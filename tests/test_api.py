@@ -370,3 +370,29 @@ def test_sniffer_ignores_preview_loops() -> None:
     assert _is_ad_url("https://cdn.example.com/videos/preview/clip.mp4") is True
     assert _is_ad_url("https://cdn.example.com/videos/thumb_video.mp4") is True
     assert _is_ad_url("https://cdn.example.com/videos/full_1080p.mp4") is False
+
+
+def test_pk_to_shortcode_and_json_scanner() -> None:
+    import json
+    from app.extractor import _extract_json_string_field
+    from app.security import _extract_canonical_from_html, pk_to_instagram_shortcode
+
+    assert pk_to_instagram_shortcode("3709200882836516320") == "DN5uoz-CS3g"
+
+    # Reserved word must NOT match as a reel shortcode
+    bad_html = '<a href="https://www.instagram.com/reel/explore">Explore</a>'
+    assert _extract_canonical_from_html("https://www.instagram.com/share/abc/", bad_html) is None
+
+    # media?id= fallback resolves cleanly
+    ios_html = '<meta property="al:ios:url" content="instagram://media?id=3709200882836516320" />'
+    assert (
+        _extract_canonical_from_html("https://www.instagram.com/share/abc/", ios_html)
+        == "https://www.instagram.com/reel/DN5uoz-CS3g/"
+    )
+
+    # Zero-recursion JSON scanner handles very large (>50KB) strings without backtracking
+    big_inner = json.dumps({"padding": "x" * 60000, "video_url": "https://cdn.example.com/v.mp4"})
+    payload = '{"contextJSON": ' + json.dumps(big_inner) + "}"
+    extracted = _extract_json_string_field(payload, "contextJSON")
+    assert extracted is not None
+    assert json.loads(json.loads(extracted))["video_url"] == "https://cdn.example.com/v.mp4"

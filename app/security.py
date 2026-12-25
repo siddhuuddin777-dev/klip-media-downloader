@@ -29,6 +29,7 @@ _TRACKING_PARAMS = {
 }
 _REDIRECT_HOST_HINTS = (
     "instagram.com/share/",
+    "instagr.am/",
     "facebook.com/share/",
     "fb.watch/",
     "vm.tiktok.com/",
@@ -178,31 +179,71 @@ def _should_resolve_redirects(url: str) -> bool:
     return any(hint in lower for hint in _REDIRECT_HOST_HINTS)
 
 
+_IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_IG_RESERVED = {
+    "explore", "audio", "reels", "reel", "login", "accounts", "share",
+    "stories", "create", "direct", "about", "developer", "legal", "privacy",
+}
+_IG_MEDIA_ID_RE = re.compile(r"media\?id=(\d{10,25})", re.IGNORECASE)
+_IG_JSON_SHORTCODE_RE = re.compile(r'"shortcode"\s*:\s*"([A-Za-z0-9_-]{8,15})"')
 _IG_CANONICAL_RE = re.compile(
-    r'https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})',
+    r"https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{8,18})",
     re.IGNORECASE,
 )
 
 
+def pk_to_instagram_shortcode(pk_str: str) -> str | None:
+    """Convert numeric Instagram media_id PK into its base64url shortcode."""
+    try:
+        pk = int(pk_str)
+    except ValueError:
+        return None
+    if pk <= 0:
+        return None
+    chars: list[str] = []
+    while pk > 0:
+        chars.append(_IG_ALPHABET[pk % 64])
+        pk //= 64
+    sc = "".join(reversed(chars))
+    return sc if len(sc) >= 6 else None
+
+
+def _is_ig_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"instagram.com", "instagr.am"} or host.endswith((".instagram.com", ".instagr.am"))
+
+
 def _extract_canonical_from_html(url: str, body: str) -> str | None:
     """For Instagram /share/ pages that return 200 HTML instead of 302, find canonical reel/post URL."""
-    if "instagram.com/share/" not in url.lower():
+    if not _is_ig_url(url):
         return None
     for pat in (
         r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:url["\']',
         r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']al:ios:url["\'][^>]+content=["\']([^"\']+)["\']',
     ):
         m = re.search(pat, body, re.IGNORECASE)
         if m:
             candidate = m.group(1).replace("&amp;", "&").strip()
             cm = _IG_CANONICAL_RE.search(candidate)
-            if cm:
+            if cm and cm.group(1).lower() not in _IG_RESERVED:
                 return f"https://www.instagram.com/reel/{cm.group(1)}/"
-    # Avoid generic homepage/login matches — only match explicit /reel|p|tv/<code>
-    cm = _IG_CANONICAL_RE.search(body)
-    if cm:
-        return f"https://www.instagram.com/reel/{cm.group(1)}/"
+            pm = _IG_MEDIA_ID_RE.search(candidate)
+            if pm and (sc := pk_to_instagram_shortcode(pm.group(1))):
+                return f"https://www.instagram.com/reel/{sc}/"
+
+    pm_body = _IG_MEDIA_ID_RE.search(body)
+    if pm_body and (sc := pk_to_instagram_shortcode(pm_body.group(1))):
+        return f"https://www.instagram.com/reel/{sc}/"
+
+    for cm in _IG_CANONICAL_RE.finditer(body):
+        if cm.group(1).lower() not in _IG_RESERVED:
+            return f"https://www.instagram.com/reel/{cm.group(1)}/"
+
+    for jm in _IG_JSON_SHORTCODE_RE.finditer(body):
+        if jm.group(1).lower() not in _IG_RESERVED:
+            return f"https://www.instagram.com/reel/{jm.group(1)}/"
     return None
 
 
@@ -212,46 +253,63 @@ def resolve_public_redirects(url: str, *, max_hops: int = 6, timeout: int = 8) -
     if not _should_resolve_redirects(current):
         return current
 
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    for _ in range(max_hops):
-        ua = (
+    uas = (
+        (
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
-            if "instagram.com" in current.lower()
-            else _DEFAULT_UA
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+            "curl/8.5.0",
+            "facebookexternalhit/1.1",
         )
-        req = urllib.request.Request(
-            current,
-            method="GET",
-            headers={
-                "User-Agent": ua,
-                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-            },
-        )
-        location: str | None = None
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                if "instagram.com/share/" in current.lower():
-                    body = resp.read(262144).decode("utf-8", errors="ignore")
-                    canonical = _extract_canonical_from_html(current, body)
-                    if canonical:
-                        current = validate_public_url(canonical)
+        if _is_ig_url(current)
+        else (_DEFAULT_UA,)
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    for ua in uas:
+        candidate = current
+        resolved = False
+        for _ in range(max_hops):
+            req = urllib.request.Request(
+                candidate,
+                method="GET",
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            location: str | None = None
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    if _is_ig_url(candidate) and "/share/" in candidate.lower():
+                        body = resp.read(600_000).decode("utf-8", errors="ignore")
+                        canonical = _extract_canonical_from_html(candidate, body)
+                        if canonical:
+                            candidate = validate_public_url(canonical)
+                            resolved = True
+                    break
+            except urllib.error.HTTPError as exc:
+                if exc.code in {301, 302, 303, 307, 308}:
+                    location = exc.headers.get("Location")
+                else:
+                    break
+            except Exception:
                 break
-        except urllib.error.HTTPError as exc:
-            if exc.code in {301, 302, 303, 307, 308}:
-                location = exc.headers.get("Location")
-            else:
-                break
-        except Exception:
-            break
 
-        if not location:
-            break
-        next_url = urljoin(current, location)
-        next_url = validate_public_url(next_url)
-        if next_url == current:
-            break
-        current = next_url
+            if not location:
+                break
+            next_url = urljoin(candidate, location)
+            next_url = validate_public_url(next_url)
+            if next_url == candidate:
+                break
+            candidate = next_url
+            if _IG_CANONICAL_RE.search(candidate):
+                resolved = True
+                break
+
+        if resolved or candidate != current:
+            current = candidate
+            if _IG_CANONICAL_RE.search(current) or "/share/" not in current.lower():
+                break
 
     return strip_tracking_params(current)
 

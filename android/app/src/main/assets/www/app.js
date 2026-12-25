@@ -385,6 +385,7 @@
       url: state.media.url,
       streamUrl: state.media.stream_url || null,
       referer: state.media.referer || null,
+      userAgent: state.media.user_agent || null,
       title: state.media.title || "media",
       mode: state.mode,
       quality: state.quality,
@@ -413,9 +414,11 @@
       els.btnUpdateYtDlp.disabled = false;
       els.btnUpdateYtDlp.textContent = "Update";
       if (payload.version) {
-        els.engineVersion.textContent = `yt-dlp ${payload.version}`;
+        els.engineVersion.textContent = `v1.1.0 · yt-dlp ${payload.version}`;
       }
-      showToast(payload.message || "Update check finished");
+      if (!payload.silent) {
+        showToast(payload.message || "Update check finished");
+      }
       return;
     }
 
@@ -518,7 +521,8 @@
       try {
         const info = JSON.parse(window.KlipNative.getEngineInfo());
         if (info.ytDlpVersion) {
-          els.engineVersion.textContent = `yt-dlp ${info.ytDlpVersion}`;
+          const av = info.appVersion ? `v${info.appVersion} · ` : "";
+          els.engineVersion.textContent = `${av}yt-dlp ${info.ytDlpVersion}`;
         }
       } catch {}
     }

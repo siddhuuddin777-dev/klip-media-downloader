@@ -11,7 +11,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
@@ -28,30 +32,53 @@ class KlipBridge(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeCancelled = HashSet<String>()
 
+    init {
+        KlipApp.onEngineUpdated = { newVer ->
+            emit(
+                "update_result",
+                JSONObject()
+                    .put("ok", true)
+                    .put("silent", true)
+                    .put("version", newVer)
+                    .put("message", "Engine updated (yt-dlp $newVer)")
+            )
+        }
+    }
+
     companion object {
         private val URL_EXTRACT_RE = Regex("""https?://[^\s<>"'\])]+""", RegexOption.IGNORE_CASE)
         private val LOGIN_REDIRECT_RE = Regex("""(/accounts/login|/login/?(?:\?|$)|/challenge/)""", RegexOption.IGNORE_CASE)
         private val IG_CANONICAL_RE = Regex(
-            """https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})""",
+            """https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{8,18})""",
             RegexOption.IGNORE_CASE
         )
         private val IG_SHORTCODE_RE = Regex(
-            """https?://(?:www\.)?instagram\.com(?:/(?!share/)[^/?#]+)?/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})""",
+            """https?://(?:www\.)?(?:instagram\.com|instagr\.am)(?:/(?!share/)[^/?#]+)?/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,24})""",
             RegexOption.IGNORE_CASE
         )
+        private val IG_MEDIA_ID_RE = Regex("""media\?id=(\d{10,25})""", RegexOption.IGNORE_CASE)
+        private val IG_JSON_SHORTCODE_RE = Regex(""""shortcode"\s*:\s*"([A-Za-z0-9_-]{8,15})"""")
+        private val IG_RESERVED = setOf(
+            "explore", "audio", "reels", "reel", "login", "accounts", "share",
+            "stories", "create", "direct", "about", "developer", "legal", "privacy"
+        )
+        private const val IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
         private val TRACKING_PARAMS = setOf(
             "igsh", "igshid", "fbclid", "utm_source", "utm_medium",
             "utm_campaign", "utm_term", "utm_content"
         )
         private val REDIRECT_HINTS = listOf(
-            "instagram.com/share/", "facebook.com/share/", "fb.watch/",
+            "instagram.com/share/", "instagr.am/", "facebook.com/share/", "fb.watch/",
             "vm.tiktok.com/", "vt.tiktok.com/", "t.co/", "bit.ly/",
             "tinyurl.com/", "youtu.be/", "pin.it/", "redd.it/", "x.com/i/"
         )
         private const val MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-        private const val IG_EMBED_UA =
+        private const val IG_IPHONE_UA =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        private const val CURL_UA = "curl/8.5.0"
+        private const val FB_BOT_UA = "facebookexternalhit/1.1"
     }
 
     private fun emit(event: String, payload: JSONObject) {
@@ -59,6 +86,76 @@ class KlipBridge(
         webView.post {
             webView.evaluateJavascript(js, null)
         }
+    }
+
+    private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Zero-recursion O(n) JSON string field extractor.
+     * Avoids Android ICU regex StackOverflowError on large (20KB+) contextJSON strings.
+     */
+    private fun extractJsonStringField(source: String, key: String): String? {
+        val marker = "\"$key\""
+        var idx = source.indexOf(marker)
+        while (idx != -1) {
+            var pos = idx + marker.length
+            while (pos < source.length && source[pos].isWhitespace()) pos++
+            if (pos < source.length && source[pos] == ':') {
+                pos++
+                while (pos < source.length && source[pos].isWhitespace()) pos++
+                if (pos < source.length && source[pos] == '"') {
+                    val start = pos
+                    pos++
+                    var escaped = false
+                    while (pos < source.length) {
+                        val c = source[pos]
+                        if (escaped) {
+                            escaped = false
+                        } else if (c == '\\') {
+                            escaped = true
+                        } else if (c == '"') {
+                            return source.substring(start, pos + 1)
+                        }
+                        pos++
+                    }
+                    return null
+                }
+            }
+            idx = source.indexOf(marker, idx + marker.length)
+        }
+        return null
+    }
+
+    private fun pkToShortcode(pkStr: String): String? {
+        var pk = pkStr.toBigIntegerOrNull() ?: return null
+        if (pk <= java.math.BigInteger.ZERO) return null
+        val base = java.math.BigInteger.valueOf(64L)
+        val sb = StringBuilder()
+        while (pk > java.math.BigInteger.ZERO) {
+            val divRem = pk.divideAndRemainder(base)
+            sb.append(IG_ALPHABET[divRem[1].toInt()])
+            pk = divRem[0]
+        }
+        return sb.reverse().toString().takeIf { it.length >= 6 }
+    }
+
+    private fun unescapeJsonUrl(raw: String): String {
+        return raw.replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u0025", "%")
+            .replace("&amp;", "&")
+            .trim()
     }
 
     private fun extractUrl(raw: String): String {
@@ -110,134 +207,214 @@ class KlipBridge(
                 return "Private or internal IP addresses cannot be accessed."
             }
         } catch (_: Throwable) {
-            // Allow yt-dlp to handle transient DNS errors with a friendly message
+            // Allow yt-dlp to surface DNS/network errors cleanly
         }
         return null
     }
 
     private fun isInstagramUrl(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
-        return host == "instagram.com" || host.endsWith(".instagram.com")
+        return host == "instagram.com" || host.endsWith(".instagram.com") ||
+            host == "instagr.am" || host.endsWith(".instagr.am")
+    }
+
+    private fun isYoutubeUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+        return host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
+    }
+
+    private fun extractInstagramShortcode(url: String): String? {
+        val sc = IG_SHORTCODE_RE.find(url)?.groupValues?.get(1) ?: return null
+        return if (sc.lowercase(Locale.US) in IG_RESERVED) null else sc
     }
 
     private fun extractCanonicalFromHtml(url: String, body: String): String? {
-        if (!url.lowercase(Locale.US).contains("instagram.com/share/")) return null
+        if (!isInstagramUrl(url)) return null
         val pats = listOf(
             Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:url["']""", RegexOption.IGNORE_CASE),
-            Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+property=["']al:ios:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         )
         for (p in pats) {
             val m = p.find(body) ?: continue
             val cand = m.groupValues[1].replace("&amp;", "&").trim()
             val cm = IG_CANONICAL_RE.find(cand)
-            if (cm != null) return "https://www.instagram.com/reel/${cm.groupValues[1]}/"
+            if (cm != null && cm.groupValues[1].lowercase(Locale.US) !in IG_RESERVED) {
+                return "https://www.instagram.com/reel/${cm.groupValues[1]}/"
+            }
+            val pkMatch = IG_MEDIA_ID_RE.find(cand)
+            if (pkMatch != null) {
+                val sc = pkToShortcode(pkMatch.groupValues[1])
+                if (sc != null) return "https://www.instagram.com/reel/$sc/"
+            }
         }
-        val cm = IG_CANONICAL_RE.find(body)
-        return cm?.let { "https://www.instagram.com/reel/${it.groupValues[1]}/" }
+        val mediaIdBody = IG_MEDIA_ID_RE.find(body)
+        if (mediaIdBody != null) {
+            val sc = pkToShortcode(mediaIdBody.groupValues[1])
+            if (sc != null) return "https://www.instagram.com/reel/$sc/"
+        }
+        IG_CANONICAL_RE.findAll(body).forEach { m ->
+            val code = m.groupValues[1]
+            if (code.lowercase(Locale.US) !in IG_RESERVED) {
+                return "https://www.instagram.com/reel/$code/"
+            }
+        }
+        IG_JSON_SHORTCODE_RE.findAll(body).forEach { m ->
+            val code = m.groupValues[1]
+            if (code.lowercase(Locale.US) !in IG_RESERVED) {
+                return "https://www.instagram.com/reel/$code/"
+            }
+        }
+        return null
     }
 
     private fun extractInstagramEmbed(pageUrl: String): SniffedResult? {
-        val shortcode = IG_SHORTCODE_RE.find(pageUrl)?.groupValues?.get(1) ?: return null
-        var body = ""
-        for (kind in listOf("reel", "p")) {
-            var conn: HttpURLConnection? = null
-            try {
-                val embedUrl = "https://www.instagram.com/$kind/$shortcode/embed/captioned/"
-                conn = (URL(embedUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 10000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", IG_EMBED_UA)
-                    setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-                    setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-                }
-                if (conn.responseCode in 200..299) {
-                    val candidate = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    if (candidate.contains("\"contextJSON\"")) {
-                        body = candidate
-                        break
+        val shortcode = extractInstagramShortcode(pageUrl) ?: return null
+        val paths = listOf(
+            "https://www.instagram.com/reel/$shortcode/embed/captioned/",
+            "https://www.instagram.com/reel/$shortcode/embed/",
+            "https://www.instagram.com/p/$shortcode/embed/captioned/",
+            "https://www.instagram.com/p/$shortcode/embed/"
+        )
+        val uas = listOf(IG_IPHONE_UA, CURL_UA)
+
+        for (embedUrl in paths) {
+            for (ua in uas) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(embedUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 9000
+                        readTimeout = 10000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", ua)
+                        setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                        setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                     }
+                    if (conn.responseCode !in 200..299) continue
+                    val body = String(conn.inputStream.use { readUpTo(it, 600_000) }, Charsets.UTF_8)
+                    val parsed = parseInstagramEmbedHtml(body, pageUrl, ua)
+                    if (parsed != null) return parsed
+                } catch (e: SnifferException) {
+                    throw e
+                } catch (_: Throwable) {
+                    continue
+                } finally {
+                    conn?.disconnect()
                 }
-            } catch (_: Throwable) {
-                continue
-            } finally {
-                conn?.disconnect()
             }
         }
-        if (body.isEmpty()) return null
+        return null
+    }
 
-        val match = Regex(""""contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")""").find(body) ?: return null
-        val root = try {
-            val innerStr = org.json.JSONTokener(match.groupValues[1]).nextValue().toString()
-            JSONObject(innerStr)
-        } catch (_: Throwable) {
-            return null
-        }
+    private fun parseInstagramEmbedHtml(body: String, pageUrl: String, ua: String): SniffedResult? {
+        // 1. Parse contextJSON via zero-recursion O(n) scanner (safe on 20KB+ payloads)
+        val rawCtxJson = extractJsonStringField(body, "contextJSON")
+        if (rawCtxJson != null) {
+            try {
+                val innerStr = JSONTokener(rawCtxJson).nextValue().toString()
+                val root = JSONObject(innerStr)
+                val ctx = root.optJSONObject("context")
+                if (ctx?.optBoolean("copyright_blocked", false) == true) {
+                    throw SnifferException(
+                        "DRM_PROTECTED",
+                        "This Instagram post is blocked due to copyright protection."
+                    )
+                }
 
-        val ctx = root.optJSONObject("context")
-        if (ctx?.optBoolean("copyright_blocked", false) == true) {
-            throw SnifferException(
-                "DRM_PROTECTED",
-                "This Instagram post is blocked due to copyright protection."
-            )
-        }
+                val media = root.optJSONObject("gql_data")?.optJSONObject("shortcode_media")
+                if (media != null) {
+                    var videoUrl = media.optString("video_url", "").takeIf { it.isNotBlank() && it != "null" }
+                    var durationSec = media.optDouble("video_duration", -1.0).takeIf { it > 0.0 }
 
-        val media = root.optJSONObject("gql_data")?.optJSONObject("shortcode_media") ?: return null
-        var videoUrl = media.optString("video_url", "").takeIf { it.isNotBlank() && it != "null" }
-        if (videoUrl == null) {
-            val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
-            if (edges != null) {
-                for (i in 0 until edges.length()) {
-                    val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
-                    if (node.optBoolean("is_video", false)) {
-                        val candidate = node.optString("video_url", "")
-                        if (candidate.isNotBlank() && candidate != "null") {
-                            videoUrl = candidate
-                            break
+                    if (videoUrl == null) {
+                        val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+                        if (edges != null) {
+                            for (i in 0 until edges.length()) {
+                                val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
+                                if (node.optBoolean("is_video", false)) {
+                                    val c = node.optString("video_url", "")
+                                    if (c.isNotBlank() && c != "null") {
+                                        videoUrl = c
+                                        if (durationSec == null) {
+                                            durationSec = node.optDouble("video_duration", -1.0).takeIf { it > 0.0 }
+                                        }
+                                        break
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    if (videoUrl == null && !media.optBoolean("is_video", true)) {
+                        throw SnifferException(
+                            "NO_STREAM_FOUND",
+                            "This Instagram post is an image, not a downloadable video."
+                        )
+                    }
+
+                    if (videoUrl != null && validateUrl(videoUrl) == null) {
+                        val thumb = media.optString("thumbnail_src", "")
+                            .ifBlank { media.optString("display_url", "") }
+                            .takeIf { it.isNotBlank() && it != "null" }
+                        val owner = media.optJSONObject("owner")?.optString("username", "").orEmpty()
+                        val caption = media.optJSONObject("edge_media_to_caption")
+                            ?.optJSONArray("edges")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("node")
+                            ?.optString("text", "")
+                            .orEmpty()
+                        val firstLine = caption.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+                        val title = when {
+                            firstLine.isNotEmpty() -> firstLine.take(90)
+                            owner.isNotEmpty() -> "Instagram Reel by @$owner"
+                            else -> "Instagram Reel"
+                        }
+                        return SniffedResult(
+                            streamUrl = videoUrl,
+                            streamType = "mp4",
+                            title = title,
+                            thumbnail = thumb,
+                            platform = "Instagram",
+                            referer = null,
+                            finalPageUrl = pageUrl,
+                            durationSec = durationSec,
+                            userAgent = ua
+                        )
+                    }
                 }
+            } catch (e: SnifferException) {
+                throw e
+            } catch (_: Throwable) {
+                // Fall through to raw field scan below
             }
         }
 
-        if (videoUrl == null) {
-            if (!media.optBoolean("is_video", true)) {
-                throw SnifferException(
-                    "NO_STREAM_FOUND",
-                    "This Instagram post is an image, not a downloadable video."
+        // 2. Resilient fallback: scan escaped video_url string directly (no backtracking regex)
+        val rawVideoField = extractJsonStringField(body, "video_url")
+        if (rawVideoField != null) {
+            val decoded = runCatching {
+                unescapeJsonUrl(JSONTokener(rawVideoField).nextValue().toString())
+            }.getOrNull()
+            if (decoded != null && decoded.startsWith("http") && validateUrl(decoded) == null) {
+                val thumbField = extractJsonStringField(body, "thumbnail_src")
+                    ?: extractJsonStringField(body, "display_url")
+                val thumb = thumbField?.let {
+                    runCatching { unescapeJsonUrl(JSONTokener(it).nextValue().toString()) }.getOrNull()
+                }
+                return SniffedResult(
+                    streamUrl = decoded,
+                    streamType = "mp4",
+                    title = "Instagram Reel",
+                    thumbnail = thumb,
+                    platform = "Instagram",
+                    referer = null,
+                    finalPageUrl = pageUrl,
+                    userAgent = ua
                 )
             }
-            return null
         }
-
-        if (validateUrl(videoUrl) != null) return null
-        val thumb = media.optString("thumbnail_src", "")
-            .ifBlank { media.optString("display_url", "") }
-            .takeIf { it.isNotBlank() && it != "null" }
-        val owner = media.optJSONObject("owner")?.optString("username", "").orEmpty()
-        val caption = media.optJSONObject("edge_media_to_caption")
-            ?.optJSONArray("edges")
-            ?.optJSONObject(0)
-            ?.optJSONObject("node")
-            ?.optString("text", "")
-            .orEmpty()
-        val firstLine = caption.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-        val title = when {
-            firstLine.isNotEmpty() -> firstLine.take(90)
-            owner.isNotEmpty() -> "Instagram Reel by @$owner"
-            else -> "Instagram Reel"
-        }
-
-        return SniffedResult(
-            streamUrl = videoUrl,
-            streamType = "mp4",
-            title = title,
-            thumbnail = thumb,
-            platform = "Instagram",
-            referer = null,
-            finalPageUrl = pageUrl
-        )
+        return null
     }
 
     private fun resolveRedirects(rawUrl: String, maxHops: Int = 6): String {
@@ -245,45 +422,158 @@ class KlipBridge(
         if (REDIRECT_HINTS.none { current.lowercase(Locale.US).contains(it) }) {
             return current
         }
-        for (i in 0 until maxHops) {
-            var conn: HttpURLConnection? = null
-            try {
-                val ua = if (isInstagramUrl(current)) IG_EMBED_UA else MOBILE_UA
-                conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    requestMethod = "GET"
-                    connectTimeout = 7000
-                    readTimeout = 7000
-                    setRequestProperty("User-Agent", ua)
-                    setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-                }
-                val code = conn.responseCode
-                if (code in listOf(301, 302, 303, 307, 308)) {
-                    val loc = conn.getHeaderField("Location") ?: break
-                    val nextUrl = URI(current).resolve(loc).toString()
-                    if (validateUrl(nextUrl) != null) break
-                    if (nextUrl == current) break
-                    current = nextUrl
-                } else if (code in 200..299 && current.lowercase(Locale.US).contains("instagram.com/share/")) {
-                    val buf = ByteArray(262144)
-                    val read = conn.inputStream.use { it.read(buf) }
-                    if (read > 0) {
-                        val canonical = extractCanonicalFromHtml(current, String(buf, 0, read, Charsets.UTF_8))
-                        if (canonical != null && validateUrl(canonical) == null) {
-                            current = canonical
-                        }
+        val uas = if (isInstagramUrl(current)) {
+            listOf(IG_IPHONE_UA, CURL_UA, FB_BOT_UA)
+        } else {
+            listOf(MOBILE_UA)
+        }
+
+        for (ua in uas) {
+            var candidate = current
+            var resolved = false
+            for (hop in 0 until maxHops) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        requestMethod = "GET"
+                        connectTimeout = 7000
+                        readTimeout = 8000
+                        setRequestProperty("User-Agent", ua)
+                        setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                        setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                     }
+                    val code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location") ?: break
+                        val nextUrl = URI(candidate).resolve(loc).toString()
+                        if (validateUrl(nextUrl) != null) break
+                        if (nextUrl == candidate) break
+                        candidate = nextUrl
+                        if (extractInstagramShortcode(candidate) != null) {
+                            resolved = true
+                            break
+                        }
+                    } else if (code in 200..299 && isInstagramUrl(candidate) && candidate.lowercase(Locale.US).contains("/share/")) {
+                        val body = String(conn.inputStream.use { readUpTo(it, 600_000) }, Charsets.UTF_8)
+                        val canonical = extractCanonicalFromHtml(candidate, body)
+                        if (canonical != null && validateUrl(canonical) == null) {
+                            candidate = canonical
+                            resolved = true
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                } catch (_: Throwable) {
                     break
-                } else {
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+            if (resolved || candidate != current) {
+                current = candidate
+                if (extractInstagramShortcode(current) != null || !current.lowercase(Locale.US).contains("/share/")) {
                     break
                 }
-            } catch (_: Throwable) {
-                break
-            } finally {
-                conn?.disconnect()
             }
         }
         return stripTrackingParams(current)
+    }
+
+    private fun downloadDirectHttp(
+        streamUrl: String,
+        destFile: File,
+        userAgent: String,
+        referer: String?,
+        jobId: String,
+        onProgress: (Double, String, String) -> Unit
+    ): Boolean {
+        var current = streamUrl
+        var conn: HttpURLConnection? = null
+        return try {
+            var redirects = 0
+            while (redirects < 5) {
+                conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 12000
+                    readTimeout = 25000
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", "*/*")
+                    if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location") ?: return false
+                    current = URI(current).resolve(loc).toString()
+                    conn.disconnect()
+                    conn = null
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) return false
+                break
+            }
+            if (conn == null) return false
+            val total = conn.contentLengthLong
+            val startMs = System.currentTimeMillis()
+            var lastEmit = 0L
+            var copied = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(destFile).use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val isCancelled = synchronized(activeCancelled) { jobId in activeCancelled }
+                        if (isCancelled) return false
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        copied += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit >= 120L) {
+                            lastEmit = now
+                            val pct = if (total > 0) (copied * 100.0 / total).coerceIn(1.0, 99.0) else 35.0
+                            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
+                            val speed = formatBytes((copied / elapsedSec).toLong()) + "/s"
+                            val detail = if (total > 0) "${formatBytes(copied)} / ${formatBytes(total)} · $speed" else "${formatBytes(copied)} · $speed"
+                            onProgress(pct, if (total > 0) "Downloading · ${pct.toInt()}%" else "Downloading...", detail)
+                        }
+                    }
+                }
+            }
+            copied > 1024L
+        } catch (_: Throwable) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun buildBaseYtDlpRequest(url: String, forceIpv4: Boolean = false, youtubeAltClient: Boolean = false): YoutubeDLRequest {
+        return YoutubeDLRequest(url).apply {
+            addOption("--ignore-config")
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--geo-bypass")
+            addOption("--socket-timeout", "25")
+            addOption("--retries", "4")
+            addOption("--fragment-retries", "8")
+            addOption("--extractor-retries", "3")
+            addOption("--file-access-retries", "3")
+            addOption("--concurrent-fragments", "4")
+            if (forceIpv4) {
+                addOption("--force-ipv4")
+            }
+            if (youtubeAltClient) {
+                addOption("--extractor-args", "youtube:player_client=android_vr,ios,web_embedded,web")
+            }
+        }
+    }
+
+    private fun isNetworkOrTimeout(raw: String): Boolean {
+        val lower = raw.lowercase(Locale.US)
+        return listOf("timed out", "timeout", "connection", "unreachable", "network", "errno 101", "reset by peer").any { lower.contains(it) }
     }
 
     @JavascriptInterface
@@ -304,6 +594,7 @@ class KlipBridge(
         val obj = JSONObject()
         val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "bundled"
         obj.put("ytDlpVersion", version)
+        obj.put("appVersion", "1.1.0")
         obj.put("platform", "android")
         return obj.toString()
     }
@@ -333,9 +624,7 @@ class KlipBridge(
                 return@launch
             }
             try {
-                val status = YoutubeDL.getInstance()
-                    .updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
-                val ver = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: ""
+                val (status, ver) = KlipApp.updateYtDlpSafely(context)
                 val msg = when (status) {
                     YoutubeDL.UpdateStatus.DONE -> "yt-dlp updated ($ver)"
                     YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp is up to date ($ver)"
@@ -381,64 +670,8 @@ class KlipBridge(
                 return@launch
             }
 
-            val init = KlipApp.awaitEngine()
-            if (init.isFailure) {
-                emit(
-                    "info_error",
-                    JSONObject()
-                        .put("requestId", requestId)
-                        .put("error", "MISSING_DEPENDENCY")
-                        .put("message", "Failed to initialize bundled yt-dlp / FFmpeg engine.")
-                )
-                return@launch
-            }
-
-            // Step 1: Primary extraction with bundled yt-dlp
-            var ytCode = ""
-            var ytMsg = ""
-            var ytDetail = ""
-            try {
-                val req = YoutubeDLRequest(resolvedUrl).apply {
-                    addOption("--no-playlist")
-                    addOption("--socket-timeout", "20")
-                }
-                val info = YoutubeDL.getInstance().getInfo(req)
-                val durationSec = info.duration.takeIf { it > 0 }
-                val payload = JSONObject().apply {
-                    put("requestId", requestId)
-                    put("url", resolvedUrl)
-                    put("title", info.title?.takeIf { it.isNotBlank() } ?: "Untitled Media")
-                    put("thumbnail", info.thumbnail ?: JSONObject.NULL)
-                    put("duration", durationSec ?: JSONObject.NULL)
-                    put("duration_text", durationSec?.let { formatDuration(it.toLong()) } ?: JSONObject.NULL)
-                    put("platform", friendlyPlatform(info.extractorKey ?: info.extractor, resolvedUrl))
-                    put("extractor", "yt-dlp")
-                    put("stream_type", info.ext?.lowercase(Locale.US) ?: "media")
-                    put("uploader", info.uploader ?: JSONObject.NULL)
-                }
-                emit("info_ok", payload)
-                return@launch
-            } catch (e: Throwable) {
-                val rawErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(200)
-                val (code, msg) = classifyError(rawErr, defaultCode = "FETCH_FAILED")
-                ytCode = code
-                ytMsg = msg
-                ytDetail = rawErr
-                if (code == "DRM_PROTECTED" || code == "GEO_RESTRICTED" || code == "NOT_FOUND") {
-                    emit(
-                        "info_error",
-                        JSONObject()
-                            .put("requestId", requestId)
-                            .put("error", code)
-                            .put("message", msg)
-                            .put("detail", ytDetail)
-                    )
-                    return@launch
-                }
-            }
-
-            // Step 1b: Public Instagram /embed/captioned/ fallback
-            if (isInstagramUrl(resolvedUrl)) {
+            // Fast path for Instagram: try public SSR /embed/captioned/ FIRST (<1s, zero 429, no Python startup)
+            if (isInstagramUrl(resolvedUrl) && extractInstagramShortcode(resolvedUrl) != null) {
                 try {
                     val ig = extractInstagramEmbed(resolvedUrl)
                     if (ig != null) {
@@ -447,10 +680,11 @@ class KlipBridge(
                             put("url", resolvedUrl)
                             put("stream_url", ig.streamUrl)
                             put("referer", JSONObject.NULL)
+                            put("user_agent", ig.userAgent ?: IG_IPHONE_UA)
                             put("title", ig.title)
                             put("thumbnail", ig.thumbnail ?: JSONObject.NULL)
-                            put("duration", JSONObject.NULL)
-                            put("duration_text", JSONObject.NULL)
+                            put("duration", ig.durationSec ?: JSONObject.NULL)
+                            put("duration_text", ig.durationSec?.let { formatDuration(it.toLong()) } ?: JSONObject.NULL)
                             put("platform", "Instagram")
                             put("extractor", "yt-dlp")
                             put("stream_type", "mp4")
@@ -468,11 +702,70 @@ class KlipBridge(
                             .put("message", e.message)
                     )
                     return@launch
+                } catch (_: Throwable) {
+                    // Continue cleanly to yt-dlp
                 }
             }
 
-            val allowSniffer = ytCode == "UNSUPPORTED_URL" || ytCode == "FETCH_FAILED" || ytCode == "DOWNLOAD_FAILED"
-            if (!allowSniffer) {
+            val init = KlipApp.awaitEngine()
+            if (init.isFailure) {
+                emit(
+                    "info_error",
+                    JSONObject()
+                        .put("requestId", requestId)
+                        .put("error", "MISSING_DEPENDENCY")
+                        .put("message", "Failed to initialize bundled yt-dlp / FFmpeg engine.")
+                )
+                return@launch
+            }
+
+            // Primary yt-dlp extraction (with automatic IPv4 / YouTube alternate client retry)
+            var ytCode: String
+            var ytMsg: String
+            var ytDetail: String
+            val attempts = buildList {
+                add(false to false)
+                if (isYoutubeUrl(resolvedUrl)) add(false to true)
+                add(true to isYoutubeUrl(resolvedUrl))
+            }
+
+            var lastErr = ""
+            var succeeded = false
+            for ((forceIpv4, ytAlt) in attempts) {
+                try {
+                    val req = buildBaseYtDlpRequest(resolvedUrl, forceIpv4 = forceIpv4, youtubeAltClient = ytAlt)
+                    val info = YoutubeDL.getInstance().getInfo(req)
+                    val durationSec = info.duration.takeIf { it > 0 }
+                    val payload = JSONObject().apply {
+                        put("requestId", requestId)
+                        put("url", resolvedUrl)
+                        put("title", info.title?.takeIf { it.isNotBlank() } ?: "Untitled Media")
+                        put("thumbnail", info.thumbnail ?: JSONObject.NULL)
+                        put("duration", durationSec ?: JSONObject.NULL)
+                        put("duration_text", durationSec?.let { formatDuration(it.toLong()) } ?: JSONObject.NULL)
+                        put("platform", friendlyPlatform(info.extractorKey ?: info.extractor, resolvedUrl))
+                        put("extractor", "yt-dlp")
+                        put("stream_type", info.ext?.lowercase(Locale.US) ?: "media")
+                        put("uploader", info.uploader ?: JSONObject.NULL)
+                    }
+                    emit("info_ok", payload)
+                    succeeded = true
+                    break
+                } catch (e: Throwable) {
+                    lastErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(220)
+                    val shouldRetry = (isNetworkOrTimeout(lastErr) && !forceIpv4) ||
+                        (isYoutubeUrl(resolvedUrl) && !ytAlt)
+                    if (!shouldRetry) break
+                }
+            }
+            if (succeeded) return@launch
+
+            val classified = classifyError(lastErr, defaultCode = "FETCH_FAILED")
+            ytCode = classified.first
+            ytMsg = classified.second
+            ytDetail = lastErr
+
+            if (ytCode == "DRM_PROTECTED" || ytCode == "GEO_RESTRICTED" || ytCode == "NOT_FOUND") {
                 emit(
                     "info_error",
                     JSONObject()
@@ -484,18 +777,28 @@ class KlipBridge(
                 return@launch
             }
 
-            // Step 2: Offscreen WebView stream sniffer fallback
+            // Fallback: Offscreen WebView stream sniffer (also resolves JS redirects on /share/ links)
+            val snifferUrl = if (isInstagramUrl(resolvedUrl) && extractInstagramShortcode(resolvedUrl) != null) {
+                "https://www.instagram.com/reel/${extractInstagramShortcode(resolvedUrl)}/embed/captioned/"
+            } else {
+                resolvedUrl
+            }
             try {
-                val sniffed = StreamSniffer.sniff(context, resolvedUrl)
+                val sniffed = StreamSniffer.sniff(
+                    context = context,
+                    pageUrl = snifferUrl,
+                    useIphoneUa = isInstagramUrl(snifferUrl)
+                )
                 val payload = JSONObject().apply {
                     put("requestId", requestId)
                     put("url", sniffed.finalPageUrl ?: resolvedUrl)
                     put("stream_url", sniffed.streamUrl)
                     put("referer", sniffed.referer ?: JSONObject.NULL)
+                    put("user_agent", sniffed.userAgent ?: JSONObject.NULL)
                     put("title", sniffed.title)
                     put("thumbnail", sniffed.thumbnail ?: JSONObject.NULL)
-                    put("duration", JSONObject.NULL)
-                    put("duration_text", JSONObject.NULL)
+                    put("duration", sniffed.durationSec ?: JSONObject.NULL)
+                    put("duration_text", sniffed.durationSec?.let { formatDuration(it.toLong()) } ?: JSONObject.NULL)
                     put("platform", sniffed.platform)
                     put("extractor", "sniffer")
                     put("stream_type", sniffed.streamType)
@@ -507,16 +810,18 @@ class KlipBridge(
                     "info_error",
                     JSONObject()
                         .put("requestId", requestId)
-                        .put("error", e.code)
-                        .put("message", e.message)
+                        .put("error", if (ytCode == "PRIVATE_OR_AUTH") ytCode else e.code)
+                        .put("message", if (ytCode == "PRIVATE_OR_AUTH") ytMsg else e.message)
+                        .put("detail", ytDetail)
                 )
             } catch (_: Throwable) {
                 emit(
                     "info_error",
                     JSONObject()
                         .put("requestId", requestId)
-                        .put("error", "NO_STREAM_FOUND")
-                        .put("message", "No publicly accessible, non-DRM media stream was found.")
+                        .put("error", ytCode)
+                        .put("message", ytMsg)
+                        .put("detail", ytDetail)
                 )
             }
         }
@@ -530,6 +835,7 @@ class KlipBridge(
             val rawUrl = reqJson.optString("url", "").trim()
             val streamUrl = reqJson.optString("streamUrl", "").takeIf { it.isNotBlank() && it != "null" }
             val referer = reqJson.optString("referer", "").takeIf { it.isNotBlank() && it != "null" }
+            val userAgent = reqJson.optString("userAgent", "").takeIf { it.isNotBlank() && it != "null" }
             val titleHint = reqJson.optString("title", "media").ifBlank { "media" }
             val mode = reqJson.optString("mode", "video")
             val quality = reqJson.optString("quality", "720")
@@ -546,28 +852,6 @@ class KlipBridge(
                 return@launch
             }
 
-            val targetUrl = if (streamUrl != null) {
-                streamUrl
-            } else {
-                val resolved = resolveRedirects(targetRaw)
-                if (isInstagramUrl(resolved)) {
-                    runCatching { extractInstagramEmbed(resolved)?.streamUrl }.getOrNull() ?: resolved
-                } else {
-                    resolved
-                }
-            }
-            val init = KlipApp.awaitEngine()
-            if (init.isFailure) {
-                emit(
-                    "download_error",
-                    JSONObject()
-                        .put("jobId", jobId)
-                        .put("error", "MISSING_DEPENDENCY")
-                        .put("message", "Bundled yt-dlp / FFmpeg engine failed to initialize.")
-                )
-                return@launch
-            }
-
             val baseTmp = context.externalCacheDir ?: context.cacheDir
             val jobDir = File(baseTmp, "klip_jobs/$jobId").apply { mkdirs() }
             val targetExt = if (mode == "audio") audioFormat else "mp4"
@@ -577,83 +861,194 @@ class KlipBridge(
                 if (quality == "best") "MP4 · Best" else "MP4 · ${quality}p"
             }
 
-            val lastEmitMs = AtomicLong(0L)
-            val lastPhase = AtomicBoolean(false)
-
-            emit(
-                "download_progress",
-                JSONObject()
-                    .put("jobId", jobId)
-                    .put("progress", 5)
-                    .put("phase", "Starting bundled yt-dlp...")
-            )
+            val emitProgress: (Double, String, String) -> Unit = { pct, phase, detail ->
+                emit(
+                    "download_progress",
+                    JSONObject()
+                        .put("jobId", jobId)
+                        .put("progress", pct)
+                        .put("phase", phase)
+                        .put("detail", detail)
+                )
+            }
 
             try {
-                val ydlReq = YoutubeDLRequest(targetUrl).apply {
-                    addOption("--no-playlist")
-                    addOption("--no-mtime")
-                    addOption("-o", "${jobDir.absolutePath}/output.%(ext)s")
-                    if (!referer.isNullOrBlank()) {
-                        addOption("--referer", referer)
-                    }
-                    if (mode == "audio") {
-                        addOption("-f", "bestaudio/best")
-                        addOption("-x")
-                        addOption("--audio-format", audioFormat)
-                        addOption("--audio-quality", "${bitrate}K")
-                    } else {
-                        val fmt = if (quality == "best") {
-                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
-                        } else {
-                            val h = quality.toIntOrNull() ?: 720
-                            val maxLong = (h * 16 / 9) + 16
-                            "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/" +
-                                "bestvideo[width<=$h][height<=$maxLong][ext=mp4]+bestaudio[ext=m4a]/" +
-                                "bestvideo[height<=$h]+bestaudio/" +
-                                "bestvideo[width<=$h][height<=$maxLong]+bestaudio/" +
-                                "best[height<=$h][ext=mp4]/best[height<=$h]/" +
-                                "best[width<=$h][height<=$maxLong]/" +
-                                "bestvideo+bestaudio/best"
+                // Fast direct HTTP path for progressive MP4 streams (instant Instagram Reel downloads!)
+                val isDirectMp4 = streamUrl != null &&
+                    mode == "video" &&
+                    (streamUrl.lowercase(Locale.US).contains(".mp4") || isInstagramUrl(rawUrl)) &&
+                    (quality == "720" || quality == "best")
+
+                if (isDirectMp4 && streamUrl != null) {
+                    emitProgress(5.0, "Downloading video...", "")
+                    val directFile = File(jobDir, "output.mp4")
+                    var ok = downloadDirectHttp(
+                        streamUrl = streamUrl,
+                        destFile = directFile,
+                        userAgent = userAgent ?: IG_IPHONE_UA,
+                        referer = referer,
+                        jobId = jobId,
+                        onProgress = emitProgress
+                    )
+
+                    // If CDN signature expired, refresh Instagram embed once and retry directly
+                    if (!ok && !synchronized(activeCancelled) { jobId in activeCancelled } && isInstagramUrl(rawUrl)) {
+                        val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
+                        if (fresh != null) {
+                            ok = downloadDirectHttp(
+                                streamUrl = fresh.streamUrl,
+                                destFile = directFile,
+                                userAgent = fresh.userAgent ?: IG_IPHONE_UA,
+                                referer = fresh.referer,
+                                jobId = jobId,
+                                onProgress = emitProgress
+                            )
                         }
-                        addOption("-f", fmt)
-                        addOption("--merge-output-format", "mp4")
                     }
+
+                    if (synchronized(activeCancelled) { jobId in activeCancelled }) {
+                        emit("download_cancelled", JSONObject().put("jobId", jobId))
+                        return@launch
+                    }
+
+                    if (ok && directFile.exists() && directFile.length() > 1024L) {
+                        val cleanFileName = MediaSaver.sanitizeFileName(titleHint, "mp4")
+                        val saved = MediaSaver.saveToDownloads(context, directFile, cleanFileName)
+                        emit(
+                            "download_complete",
+                            JSONObject()
+                                .put("jobId", jobId)
+                                .put("title", titleHint)
+                                .put("filename", saved.displayName)
+                                .put("formatLabel", formatLabel)
+                                .put("sizeText", formatBytes(saved.sizeBytes))
+                                .put("locationLabel", saved.locationLabel)
+                                .put("uri", saved.uri?.toString() ?: "")
+                                .put("mimeType", saved.mimeType)
+                        )
+                        return@launch
+                    }
+                    directFile.delete()
                 }
 
-                YoutubeDL.getInstance().execute(ydlReq, jobId) { progress, etaInSeconds, line ->
-                    val pct = progress.coerceIn(0f, 99f)
-                    val isMerging = line.contains("Merger", ignoreCase = true) ||
-                        line.contains("ExtractAudio", ignoreCase = true) ||
-                        line.contains("ffmpeg", ignoreCase = true)
-                    val now = System.currentTimeMillis()
-                    val phaseChanged = isMerging && lastPhase.compareAndSet(false, true)
-                    // Throttle UI updates to avoid flooding WebView thread during large downloads
-                    if (!phaseChanged && pct < 99f && now - lastEmitMs.get() < 140L) {
-                        return@execute
-                    }
-                    lastEmitMs.set(now)
-
-                    val phase = when {
-                        isMerging -> "Merging with FFmpeg..."
-                        pct > 0f -> "Downloading · ${pct.toInt()}%"
-                        else -> "Extracting media..."
-                    }
-                    val etaText = if (etaInSeconds > 0) "ETA ${formatDuration(etaInSeconds)}" else ""
+                // Engine path (yt-dlp + bundled QuickJS + bundled FFmpeg 7.1.1)
+                val init = KlipApp.awaitEngine()
+                if (init.isFailure) {
                     emit(
-                        "download_progress",
+                        "download_error",
                         JSONObject()
                             .put("jobId", jobId)
-                            .put("progress", pct.toDouble())
-                            .put("phase", phase)
-                            .put("detail", etaText)
+                            .put("error", "MISSING_DEPENDENCY")
+                            .put("message", "Bundled yt-dlp / FFmpeg engine failed to initialize.")
                     )
+                    return@launch
                 }
 
-                val wasCancelled = synchronized(activeCancelled) { activeCancelled.remove(jobId) }
-                if (wasCancelled) {
+                val targetUrl = streamUrl ?: resolveRedirects(targetRaw)
+                val lastEmitMs = AtomicLong(0L)
+                val lastPhase = AtomicBoolean(false)
+                emitProgress(6.0, "Starting yt-dlp engine...", "")
+
+                val attempts = buildList {
+                    add(false to false)
+                    if (isYoutubeUrl(targetUrl)) add(false to true)
+                    add(true to isYoutubeUrl(targetUrl))
+                }
+
+                var lastErr = ""
+                var ydlSucceeded = false
+                for ((forceIpv4, ytAlt) in attempts) {
+                    try {
+                        val ydlReq = buildBaseYtDlpRequest(targetUrl, forceIpv4 = forceIpv4, youtubeAltClient = ytAlt).apply {
+                            addOption("-o", "${jobDir.absolutePath}/output.%(ext)s")
+                            if (!referer.isNullOrBlank()) addOption("--referer", referer)
+                            if (!userAgent.isNullOrBlank()) addOption("--user-agent", userAgent)
+                            if (mode == "audio") {
+                                addOption("-f", "bestaudio/best")
+                                addOption("-x")
+                                addOption("--audio-format", audioFormat)
+                                addOption("--audio-quality", "${bitrate}K")
+                            } else {
+                                val fmt = if (quality == "best") {
+                                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+                                } else {
+                                    val h = quality.toIntOrNull() ?: 720
+                                    val maxLong = (h * 16 / 9) + 16
+                                    "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/" +
+                                        "bestvideo[width<=$h][height<=$maxLong][ext=mp4]+bestaudio[ext=m4a]/" +
+                                        "bestvideo[height<=$h]+bestaudio/" +
+                                        "bestvideo[width<=$h][height<=$maxLong]+bestaudio/" +
+                                        "best[height<=$h][ext=mp4]/best[height<=$h]/" +
+                                        "best[width<=$h][height<=$maxLong]/" +
+                                        "bestvideo+bestaudio/best"
+                                }
+                                addOption("-f", fmt)
+                                addOption("--merge-output-format", "mp4")
+                            }
+                        }
+
+                        YoutubeDL.getInstance().execute(ydlReq, jobId) { progress, etaInSeconds, line ->
+                            val pct = progress.coerceIn(0f, 99f)
+                            val isMerging = line.contains("Merger", ignoreCase = true) ||
+                                line.contains("ExtractAudio", ignoreCase = true) ||
+                                line.contains("ffmpeg", ignoreCase = true)
+                            val now = System.currentTimeMillis()
+                            val phaseChanged = isMerging && lastPhase.compareAndSet(false, true)
+                            if (!phaseChanged && pct < 99f && now - lastEmitMs.get() < 140L) return@execute
+                            lastEmitMs.set(now)
+
+                            val phase = when {
+                                isMerging -> "Merging with FFmpeg..."
+                                pct > 0f -> "Downloading · ${pct.toInt()}%"
+                                else -> "Extracting media..."
+                            }
+                            val etaText = if (etaInSeconds > 0) "ETA ${formatDuration(etaInSeconds)}" else ""
+                            emitProgress(pct.toDouble(), phase, etaText)
+                        }
+                        ydlSucceeded = true
+                        break
+                    } catch (e: Throwable) {
+                        val wasCancelled = synchronized(activeCancelled) { activeCancelled.remove(jobId) }
+                        if (wasCancelled) {
+                            emit("download_cancelled", JSONObject().put("jobId", jobId))
+                            return@launch
+                        }
+                        lastErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(220)
+                        val shouldRetry = (isNetworkOrTimeout(lastErr) && !forceIpv4) ||
+                            (isYoutubeUrl(targetUrl) && !ytAlt)
+                        if (!shouldRetry) break
+                    }
+                }
+
+                // Final Instagram rescue: if yt-dlp failed on video mode (e.g., 360p/1080p/429), grab embed MP4 directly
+                if (!ydlSucceeded && mode == "video" && isInstagramUrl(rawUrl)) {
+                    emitProgress(20.0, "Switching to direct Instagram stream...", "")
+                    val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
+                    if (fresh != null) {
+                        val rescueFile = File(jobDir, "output.mp4")
+                        val ok = downloadDirectHttp(
+                            streamUrl = fresh.streamUrl,
+                            destFile = rescueFile,
+                            userAgent = fresh.userAgent ?: IG_IPHONE_UA,
+                            referer = fresh.referer,
+                            jobId = jobId,
+                            onProgress = emitProgress
+                        )
+                        if (ok && rescueFile.exists() && rescueFile.length() > 1024L) {
+                            ydlSucceeded = true
+                        }
+                    }
+                }
+
+                if (!ydlSucceeded) {
+                    val (code, msg) = classifyError(lastErr, defaultCode = "DOWNLOAD_FAILED")
                     emit(
-                        "download_cancelled",
-                        JSONObject().put("jobId", jobId)
+                        "download_error",
+                        JSONObject()
+                            .put("jobId", jobId)
+                            .put("error", code)
+                            .put("message", msg)
+                            .put("detail", lastErr)
                     )
                     return@launch
                 }
@@ -689,7 +1084,7 @@ class KlipBridge(
                     emit("download_cancelled", JSONObject().put("jobId", jobId))
                     return@launch
                 }
-                val rawErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(200)
+                val rawErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(220)
                 val (code, msg) = classifyError(rawErr, defaultCode = "DOWNLOAD_FAILED")
                 emit(
                     "download_error",
@@ -749,6 +1144,9 @@ class KlipBridge(
                 "archiveorg" -> "Internet Archive"
                 "bilibili" -> "Bilibili"
                 "peertube" -> "PeerTube"
+                "pornhub" -> "PornHub"
+                "xvideos" -> "XVideos"
+                "xnxx" -> "XNXX"
                 else -> key.replaceFirstChar { it.uppercaseChar() }
             }
         }

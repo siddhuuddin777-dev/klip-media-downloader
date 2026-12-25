@@ -192,9 +192,12 @@ def _build_ydl_base_opts() -> dict[str, Any]:
         "no_warnings": True,
         "logger": _SilentLogger(),
         "noplaylist": True,
-        "socket_timeout": 20,
-        "retries": 2,
-        "fragment_retries": 3,
+        "socket_timeout": 25,
+        "retries": 4,
+        "fragment_retries": 8,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+        "concurrent_fragment_downloads": 4,
         "nocheckcertificate": False,
         "geo_bypass": False,
         "extract_flat": False,
@@ -308,6 +311,9 @@ def _friendly_platform(raw_extractor: str | None, url: str) -> str:
             "archiveorg": "Internet Archive",
             "bilibili": "Bilibili",
             "peertube": "PeerTube",
+            "pornhub": "PornHub",
+            "xvideos": "XVideos",
+            "xnxx": "XNXX",
         }
         return special.get(name.lower(), name.title())
 
@@ -731,32 +737,64 @@ def _sniff_stream_with_playwright(url: str) -> SniffedStream:
 
 
 _IG_SHORTCODE_RE = re.compile(
-    r"https?://(?:www\.)?instagram\.com(?:/(?!share/)[^/?#]+)?/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,})",
+    r"https?://(?:www\.)?(?:instagram\.com|instagr\.am)(?:/(?!share/)[^/?#]+)?/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,24})",
     re.IGNORECASE,
 )
+_IG_RESERVED = {
+    "explore", "audio", "reels", "reel", "login", "accounts", "share",
+    "stories", "create", "direct", "about", "developer", "legal", "privacy",
+}
 _IG_EMBED_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 )
 
 
+def _extract_json_string_field(source: str, key: str) -> str | None:
+    """Zero-recursion O(n) scanner for a JSON string value by key."""
+    marker = f'"{key}"'
+    idx = source.find(marker)
+    while idx != -1:
+        pos = idx + len(marker)
+        while pos < len(source) and source[pos].isspace():
+            pos += 1
+        if pos < len(source) and source[pos] == ":":
+            pos += 1
+            while pos < len(source) and source[pos].isspace():
+                pos += 1
+            if pos < len(source) and source[pos] == '"':
+                start = pos
+                pos += 1
+                escaped = False
+                while pos < len(source):
+                    c = source[pos]
+                    if escaped:
+                        escaped = False
+                    elif c == "\\":
+                        escaped = True
+                    elif c == '"':
+                        return source[start : pos + 1]
+                    pos += 1
+                return None
+        idx = source.find(marker, idx + len(marker))
+    return None
+
+
 def _extract_instagram_shortcode(url: str) -> str | None:
     m = _IG_SHORTCODE_RE.search(url)
-    return m.group(1) if m else None
+    if not m:
+        return None
+    sc = m.group(1)
+    return None if sc.lower() in _IG_RESERVED else sc
 
 
 def _is_instagram_url(url: str) -> bool:
     host = (urllib.parse.urlparse(url).hostname or "").lower()
-    return host == "instagram.com" or host.endswith(".instagram.com")
+    return host in {"instagram.com", "instagr.am"} or host.endswith((".instagram.com", ".instagr.am"))
 
 
 def _extract_instagram_embed(url: str) -> SniffedStream | None:
-    """Fallback for public Instagram Reels/Posts via the public /embed/captioned/ page.
-
-    Returns a SniffedStream containing the direct non-DRM MP4 video_url when publicly
-    exposed in contextJSON. Raises MediaError for copyright-blocked or image-only posts,
-    or returns None if embed metadata isn't available (e.g. private/deleted).
-    """
+    """Fast public Instagram extractor via /embed/captioned/ and /embed/ pages."""
     shortcode = _extract_instagram_shortcode(url)
     if not shortcode:
         return None
@@ -764,99 +802,106 @@ def _extract_instagram_embed(url: str) -> SniffedStream | None:
     import json as _json
     import urllib.request as _urllib_req
 
-    body = ""
-    for kind in ("reel", "p"):
-        embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/captioned/"
-        req = _urllib_req.Request(
-            embed_url,
-            headers={
-                "User-Agent": _IG_EMBED_UA,
-                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        try:
-            with _urllib_req.urlopen(req, timeout=12) as resp:
-                candidate_body = resp.read().decode("utf-8", errors="ignore")
-                if '"contextJSON"' in candidate_body:
-                    body = candidate_body
-                    break
-        except Exception as exc:
-            logger.debug("Instagram embed fetch failed (%s): %s", embed_url, exc)
-            continue
+    urls_to_try = (
+        f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
+        f"https://www.instagram.com/reel/{shortcode}/embed/",
+        f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+        f"https://www.instagram.com/p/{shortcode}/embed/",
+    )
+    uas = (_IG_EMBED_UA, "curl/8.5.0")
 
-    if not body:
-        return None
-
-    m = re.search(r'"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")', body)
-    if not m:
-        return None
-
-    try:
-        data = _json.loads(_json.loads(m.group(1)))
-    except Exception:
-        return None
-
-    ctx = data.get("context") or {}
-    if ctx.get("copyright_blocked") is True:
-        raise MediaError(
-            ErrorCode.DRM_PROTECTED,
-            "This Instagram post is blocked due to copyright protection.",
-            status_code=422,
-        )
-
-    media = (data.get("gql_data") or {}).get("shortcode_media") or {}
-    if not media:
-        return None
-
-    # Direct video_url or first video inside a carousel post
-    video_url = media.get("video_url")
-    duration = media.get("video_duration")
-    if not video_url:
-        sidecar = (media.get("edge_sidecar_to_children") or {}).get("edges") or []
-        for edge in sidecar:
-            node = (edge or {}).get("node") or {}
-            if node.get("is_video") and node.get("video_url"):
-                video_url = node["video_url"]
-                duration = duration or node.get("video_duration")
-                break
-
-    if not video_url:
-        if media.get("is_video") is False:
-            raise MediaError(
-                ErrorCode.NO_STREAM_FOUND,
-                "This Instagram post is an image, not a downloadable video.",
-                status_code=422,
+    for embed_url in urls_to_try:
+        for ua in uas:
+            req = _urllib_req.Request(
+                embed_url,
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
             )
-        return None
+            try:
+                with _urllib_req.urlopen(req, timeout=10) as resp:
+                    body = resp.read(600_000).decode("utf-8", errors="ignore")
+            except Exception as exc:
+                logger.debug("Instagram embed fetch failed (%s): %s", embed_url, exc)
+                continue
 
-    video_url = validate_public_url(str(video_url))
-    thumbnail = media.get("thumbnail_src") or media.get("display_url")
-    owner = (media.get("owner") or {}).get("username") or ""
-    caption_edges = (media.get("edge_media_to_caption") or {}).get("edges") or []
-    caption = ""
-    if caption_edges:
-        caption = ((caption_edges[0] or {}).get("node") or {}).get("text") or ""
-    first_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
-    title = first_line[:90] if first_line else (
-        f"Instagram Reel by @{owner}" if owner else "Instagram Reel"
-    )
+            raw_ctx = _extract_json_string_field(body, "contextJSON")
+            if raw_ctx:
+                try:
+                    data = _json.loads(_json.loads(raw_ctx))
+                except Exception:
+                    data = None
+                if isinstance(data, dict):
+                    ctx = data.get("context") or {}
+                    if ctx.get("copyright_blocked") is True:
+                        raise MediaError(
+                            ErrorCode.DRM_PROTECTED,
+                            "This Instagram post is blocked due to copyright protection.",
+                            status_code=422,
+                        )
+                    media = (data.get("gql_data") or {}).get("shortcode_media") or {}
+                    video_url = media.get("video_url")
+                    duration = media.get("video_duration")
+                    if not video_url:
+                        for edge in (media.get("edge_sidecar_to_children") or {}).get("edges") or []:
+                            node = (edge or {}).get("node") or {}
+                            if node.get("is_video") and node.get("video_url"):
+                                video_url = node["video_url"]
+                                duration = duration or node.get("video_duration")
+                                break
+                    if not video_url and media.get("is_video") is False:
+                        raise MediaError(
+                            ErrorCode.NO_STREAM_FOUND,
+                            "This Instagram post is an image, not a downloadable video.",
+                            status_code=422,
+                        )
+                    if video_url:
+                        video_url = validate_public_url(str(video_url))
+                        thumbnail = media.get("thumbnail_src") or media.get("display_url")
+                        owner = (media.get("owner") or {}).get("username") or ""
+                        caption_edges = (media.get("edge_media_to_caption") or {}).get("edges") or []
+                        caption = ((caption_edges[0] or {}).get("node") or {}).get("text", "") if caption_edges else ""
+                        first_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
+                        title = first_line[:90] if first_line else (
+                            f"Instagram Reel by @{owner}" if owner else "Instagram Reel"
+                        )
+                        dur_val = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
+                        return SniffedStream(
+                            url=video_url,
+                            stream_type="mp4",
+                            score=130,
+                            title=title,
+                            thumbnail=thumbnail,
+                            duration=dur_val,
+                            platform="Instagram",
+                            headers={"User-Agent": ua},
+                        )
 
-    dur_val = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
-    return SniffedStream(
-        url=video_url,
-        stream_type="mp4",
-        score=130,
-        title=title,
-        thumbnail=thumbnail,
-        duration=dur_val,
-        platform="Instagram",
-        headers={"User-Agent": _IG_EMBED_UA},
-    )
+            raw_vid = _extract_json_string_field(body, "video_url")
+            if raw_vid:
+                try:
+                    decoded = _json.loads(raw_vid).replace("\\/", "/").replace("\\u0026", "&")
+                except Exception:
+                    decoded = ""
+                if decoded.startswith("http"):
+                    decoded = validate_public_url(decoded)
+                    return SniffedStream(
+                        url=decoded,
+                        stream_type="mp4",
+                        score=120,
+                        title="Instagram Reel",
+                        thumbnail=None,
+                        duration=None,
+                        platform="Instagram",
+                        headers={"User-Agent": ua},
+                    )
+    return None
 
 
 def fetch_media_info(url: str) -> MediaInfoResponse:
-    """Run Step 1 (yt-dlp), public Instagram embed fallback, then Step 2 (Playwright sniffer)."""
+    """Run fast Instagram embed path, yt-dlp primary, then Playwright sniffer fallback."""
     validated_url = validate_public_url(url)
     resolved_url = resolve_public_redirects(validated_url)
 
@@ -867,16 +912,8 @@ def fetch_media_info(url: str) -> MediaInfoResponse:
             status_code=422,
         )
 
-    yt_err: MediaError | None = None
-    try:
-        return _extract_with_yt_dlp(resolved_url)
-    except MediaError as exc:
-        yt_err = exc
-        if exc.code in {ErrorCode.DRM_PROTECTED, ErrorCode.GEO_RESTRICTED, ErrorCode.NOT_FOUND}:
-            raise
-
-    # For public Instagram Reels/Posts, try /embed/captioned/ before giving up or launching Playwright
-    if _is_instagram_url(resolved_url):
+    # Fast path for public Instagram Reels/Posts (<1s, real caption title & duration, avoids 429s)
+    if _is_instagram_url(resolved_url) and _extract_instagram_shortcode(resolved_url):
         ig_stream = _extract_instagram_embed(resolved_url)
         if ig_stream:
             return MediaInfoResponse(
@@ -890,6 +927,14 @@ def fetch_media_info(url: str) -> MediaInfoResponse:
                 stream_type="mp4",
                 stream_url=ig_stream.url,
             )
+
+    yt_err: MediaError | None = None
+    try:
+        return _extract_with_yt_dlp(resolved_url)
+    except MediaError as exc:
+        yt_err = exc
+        if exc.code in {ErrorCode.DRM_PROTECTED, ErrorCode.GEO_RESTRICTED, ErrorCode.NOT_FOUND}:
+            raise
 
     _SNIFFER_FALLBACK_CODES = {
         ErrorCode.UNSUPPORTED_URL,

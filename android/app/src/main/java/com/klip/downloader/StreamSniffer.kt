@@ -10,11 +10,15 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -25,14 +29,17 @@ data class SniffedResult(
     val thumbnail: String?,
     val platform: String,
     val referer: String?,
-    val finalPageUrl: String? = null
+    val finalPageUrl: String? = null,
+    val durationSec: Double? = null,
+    val userAgent: String? = null
 )
 
 class SnifferException(val code: String, override val message: String) : Exception(message)
 
 /**
- * Fallback stream sniffer using a temporary offscreen WebView to detect direct,
- * publicly accessible, non-DRM .mp4, .m3u8, or .mpd stream URLs.
+ * Fallback stream sniffer using an offscreen WebView to detect direct, publicly
+ * accessible, non-DRM .mp4, .m3u8, or .mpd streams from network traffic, DOM tags,
+ * meta tags, and inline player JSON (never performing network I/O on main thread).
  */
 object StreamSniffer {
 
@@ -40,7 +47,13 @@ object StreamSniffer {
     private val LOGIN_REDIRECT_RE = Regex("""(/accounts/login|/login/?(?:\?|$)|/challenge/)""", RegexOption.IGNORE_CASE)
     private val AD_HINTS = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "adnxs.com", "amazon-adsystem.com", "taboola.com", "outbrain.com"
+        "adnxs.com", "amazon-adsystem.com", "taboola.com", "outbrain.com",
+        "moatads.com", "scorecardresearch.com", "exoclick.com", "trafficjunky.net",
+        "popads.net", "juicyads.com", "tsyndicate.com"
+    )
+    private val PREVIEW_PATH_HINTS = listOf(
+        "/preview/", "_preview.", "thumb_video", "trailer_thumb",
+        "/thumbs/", "/sprites/", "storyboard", "hover_video", "teaser_thumb"
     )
     private val DRM_HINTS = listOf(
         "widevine", "playready", "fairplay", "streamingkeydelivery",
@@ -56,23 +69,53 @@ object StreamSniffer {
         "cenc:default_kid"
     )
 
-    private data class Candidate(val score: Int, val streamType: String, val url: String, val referer: String?)
+    private const val MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val IPHONE_UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
-    private fun manifestHasDrm(manifestUrl: String, referer: String?): Boolean {
+    private data class Candidate(
+        val score: Int,
+        val streamType: String,
+        val url: String,
+        val referer: String?
+    )
+
+    private data class RawScan(
+        val candidates: List<Candidate>,
+        val drmDetected: Boolean,
+        val title: String,
+        val thumbnail: String?,
+        val currentUrl: String
+    )
+
+    private fun readUpTo(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun manifestHasDrm(manifestUrl: String, referer: String?, ua: String): Boolean {
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
+            conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
                 readTimeout = 4000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) Chrome/131.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("User-Agent", ua)
                 if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
             }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val buf = ByteArray(8192)
-                val read = conn.inputStream.use { it.read(buf) }
-                if (read > 0) {
-                    val sample = String(buf, 0, read, Charsets.UTF_8).lowercase()
+            if (conn.responseCode in 200..299) {
+                val bytes = conn.inputStream.use { readUpTo(it, 16384) }
+                if (bytes.isNotEmpty()) {
+                    val sample = String(bytes, Charsets.UTF_8).lowercase(Locale.US)
                     DRM_MANIFEST_HINTS.any { sample.contains(it) }
                 } else {
                     false
@@ -82,54 +125,67 @@ object StreamSniffer {
             }
         } catch (_: Throwable) {
             false
+        } finally {
+            conn?.disconnect()
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun sniff(context: Context, pageUrl: String, timeoutMs: Long = 18_000L): SniffedResult {
+    suspend fun sniff(
+        context: Context,
+        pageUrl: String,
+        timeoutMs: Long = 16_000L,
+        useIphoneUa: Boolean = false
+    ): SniffedResult {
+        val ua = if (useIphoneUa) IPHONE_UA else MOBILE_UA
         val mainHandler = Handler(Looper.getMainLooper())
-        val deferred = CompletableDeferred<Result<SniffedResult>>()
+        val deferred = CompletableDeferred<RawScan>()
         val candidates = CopyOnWriteArrayList<Candidate>()
         val seen = HashSet<String>()
         val drmDetected = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
+        val earlyFinishScheduled = AtomicBoolean(false)
+        val pageFinishedScheduled = AtomicBoolean(false)
         var webView: WebView? = null
 
-        fun isAd(url: String): Boolean {
-            val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        fun isAdOrPreview(url: String): Boolean {
+            val lower = url.lowercase(Locale.US)
+            val uri = runCatching { URI(lower) }.getOrNull()
+            val host = uri?.host.orEmpty()
             if (AD_HINTS.any { host.contains(it) }) return true
-            val path = runCatching { URI(url).path?.lowercase().orEmpty() }.getOrDefault("")
-            return path.contains("/preview/") ||
-                path.contains("_preview.") ||
-                path.contains("thumb_video") ||
-                path.contains("trailer_thumb")
+            val path = uri?.path.orEmpty()
+            if (PREVIEW_PATH_HINTS.any { path.contains(it) }) return true
+            return false
         }
 
-        fun considerUrl(rawUrl: String, referer: String?) {
-            if (rawUrl.isBlank()) return
-            val lower = rawUrl.lowercase()
+        fun recordCandidate(rawUrl: String, referer: String?, bonusScore: Int = 0) {
+            val clean = rawUrl.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&").trim()
+            if (clean.isBlank()) return
+            val lower = clean.lowercase(Locale.US)
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
-            if (isAd(lower)) return
+            if (isAdOrPreview(lower)) return
             if (DRM_HINTS.any { lower.contains(it) }) {
                 drmDetected.set(true)
                 return
             }
             val match = STREAM_EXT.find(lower) ?: return
-            val ext = match.groupValues[1].lowercase()
-            val (streamType, score) = when (ext) {
-                "m3u8" -> "hls" to 110
-                "mp4" -> "mp4" to 100
-                "mpd" -> "dash" to 80
+            val ext = match.groupValues[1].lowercase(Locale.US)
+            val (streamType, baseScore) = when (ext) {
+                "m3u8" -> "hls" to (if (lower.contains("master")) 125 else 108)
+                "mp4" -> "mp4" to 105
+                "mpd" -> "dash" to 85
                 else -> return
             }
             synchronized(seen) {
-                if (!seen.add(rawUrl)) return
+                if (!seen.add(clean)) return
             }
-            if ((streamType == "hls" || streamType == "dash") && manifestHasDrm(rawUrl, referer)) {
-                drmDetected.set(true)
-                return
+            val qBonus = when {
+                lower.contains("1080") -> 18
+                lower.contains("720") -> 12
+                lower.contains("480") -> 6
+                else -> 0
             }
-            candidates.add(Candidate(score, streamType, rawUrl, referer))
+            candidates.add(Candidate(baseScore + bonusScore + qBonus, streamType, clean, referer))
         }
 
         fun finishWith(wv: WebView?) {
@@ -138,25 +194,45 @@ object StreamSniffer {
                 val extractJs = """
                     (function() {
                         const srcs = [];
+                        const add = (u, s) => { if (u && typeof u === 'string') srcs.push({url: u, bonus: s || 0}); };
                         document.querySelectorAll('video, video source, audio source').forEach(el => {
-                            const s = el.currentSrc || el.src || el.getAttribute('src');
-                            if (s) srcs.push(s);
+                            add(el.currentSrc || el.src || el.getAttribute('src'), 20);
                         });
+                        ['og:video:secure_url', 'og:video:url', 'og:video', 'twitter:player:stream'].forEach(k => {
+                            const m = document.querySelector('meta[property="' + k + '"], meta[name="' + k + '"]');
+                            if (m && m.content) add(m.content, 25);
+                        });
+                        // Extract video URLs from inline player JSON (flashvars, video_url, video_versions, mediaDefinitions)
+                        try {
+                            const html = document.documentElement.innerHTML || '';
+                            const patterns = [
+                                /"video_url"\s*:\s*"(https?:[^"]+)"/gi,
+                                /"playAddr"\s*:\s*"(https?:[^"]+)"/gi,
+                                /"contentUrl"\s*:\s*"(https?:[^"]+\.(?:mp4|m3u8)[^"]*)"/gi,
+                                /"videoUrl"\s*:\s*"(https?:[^"]+)"/gi,
+                                /(https?:\\\/\\\/[^"'\s<>]+\.(?:mp4|m3u8)(?:\?[^"'\s<>]*)?)/gi,
+                                /(https?:\/\/[^"'\s<>]+\.(?:mp4|m3u8)(?:\?[^"'\s<>]*)?)/gi
+                            ];
+                            for (const p of patterns) {
+                                let m;
+                                let count = 0;
+                                while ((m = p.exec(html)) !== null && count < 15) {
+                                    add(m[1], 5);
+                                    count++;
+                                }
+                            }
+                        } catch (_) {}
                         return JSON.stringify({
                             title: (document.querySelector('meta[property="og:title"]')?.content || document.title || '').trim(),
                             image: document.querySelector('meta[property="og:image"]')?.content || null,
                             url: location.href,
-                            sources: srcs
+                            sources: srcs.slice(0, 40)
                         });
                     })();
                 """.trimIndent()
 
                 if (wv == null) {
-                    deferred.complete(
-                        Result.failure(
-                            SnifferException("NO_STREAM_FOUND", "No playable non-DRM stream was detected.")
-                        )
-                    )
+                    deferred.complete(RawScan(candidates.toList(), drmDetected.get(), "", null, pageUrl))
                     return@Runnable
                 }
 
@@ -178,11 +254,13 @@ object StreamSniffer {
                         val srcs = obj.optJSONArray("sources")
                         if (srcs != null) {
                             for (i in 0 until srcs.length()) {
-                                val src = srcs.optString(i, "")
+                                val entry = srcs.optJSONObject(i) ?: continue
+                                val src = entry.optString("url", "")
+                                val bonus = entry.optInt("bonus", 0)
                                 val resolved = runCatching {
                                     URI(currentUrl).resolve(src).toString()
                                 }.getOrDefault(src)
-                                considerUrl(resolved, currentUrl)
+                                recordCandidate(resolved, currentUrl, bonus)
                             }
                         }
                     } catch (_: Throwable) {
@@ -193,60 +271,15 @@ object StreamSniffer {
                         wv.destroy()
                     }
 
-                    val best = candidates.maxByOrNull { it.score }
-                    if (best == null) {
-                        when {
-                            drmDetected.get() -> deferred.complete(
-                                Result.failure(
-                                    SnifferException(
-                                        "DRM_PROTECTED",
-                                        "This page uses DRM protection, so its stream cannot be downloaded."
-                                    )
-                                )
-                            )
-                            LOGIN_REDIRECT_RE.containsMatchIn(currentUrl) -> deferred.complete(
-                                Result.failure(
-                                    SnifferException(
-                                        "PRIVATE_OR_AUTH",
-                                        "This link redirects to a sign-in page and cannot be downloaded without authentication."
-                                    )
-                                )
-                            )
-                            title.lowercase().contains("404") || title.lowercase().contains("not found") -> deferred.complete(
-                                Result.failure(
-                                    SnifferException(
-                                        "NOT_FOUND",
-                                        "This media could not be found — it may have been deleted."
-                                    )
-                                )
-                            )
-                            else -> deferred.complete(
-                                Result.failure(
-                                    SnifferException(
-                                        "NO_STREAM_FOUND",
-                                        "No publicly accessible .mp4, .m3u8, or .mpd stream was found."
-                                    )
-                                )
-                            )
-                        }
-                    } else {
-                        val host = runCatching {
-                            URI(currentUrl).host?.removePrefix("www.")?.lowercase()
-                        }.getOrNull().orEmpty().ifEmpty { "Web" }
-                        deferred.complete(
-                            Result.success(
-                                SniffedResult(
-                                    streamUrl = best.url,
-                                    streamType = best.streamType,
-                                    title = title.ifEmpty { "Media from $host" },
-                                    thumbnail = thumb,
-                                    platform = host,
-                                    referer = best.referer,
-                                    finalPageUrl = currentUrl
-                                )
-                            )
+                    deferred.complete(
+                        RawScan(
+                            candidates = candidates.toList(),
+                            drmDetected = drmDetected.get(),
+                            title = title,
+                            thumbnail = thumb,
+                            currentUrl = currentUrl
                         )
-                    }
+                    )
                 }
             })
         }
@@ -261,8 +294,7 @@ object StreamSniffer {
                     mediaPlaybackRequiresUserGesture = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     loadsImagesAutomatically = false
-                    userAgentString =
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    userAgentString = ua
                 }
 
                 wv.webViewClient = object : WebViewClient() {
@@ -274,32 +306,35 @@ object StreamSniffer {
                             val ref = request.requestHeaders?.get("Referer")
                                 ?: request.requestHeaders?.get("referer")
                                 ?: pageUrl
-                            considerUrl(reqUrl, ref)
-                            if (candidates.any { it.streamType == "mp4" || it.streamType == "hls" }) {
-                                mainHandler.postDelayed({ finishWith(wv) }, 900)
+                            recordCandidate(reqUrl, ref, bonusScore = 15)
+                            if (
+                                candidates.any { it.streamType == "mp4" || it.streamType == "hls" } &&
+                                earlyFinishScheduled.compareAndSet(false, true)
+                            ) {
+                                // Wait briefly so higher-quality master playlists or main videos supersede teasers
+                                mainHandler.postDelayed({ finishWith(wv) }, 2200)
                             }
                         }
                         return null
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        mainHandler.postDelayed({ finishWith(wv) }, 3500)
+                        if (pageFinishedScheduled.compareAndSet(false, true)) {
+                            // Give JS players time to initialize and emit stream URLs
+                            mainHandler.postDelayed({ finishWith(wv) }, 5000)
+                        }
                     }
                 }
 
                 wv.loadUrl(pageUrl)
                 mainHandler.postDelayed({ finishWith(wv) }, timeoutMs)
             } catch (_: Throwable) {
-                deferred.complete(
-                    Result.failure(
-                        SnifferException("NO_STREAM_FOUND", "Could not scan page for streams.")
-                    )
-                )
+                deferred.complete(RawScan(emptyList(), false, "", null, pageUrl))
             }
         }
 
-        val outcome = withTimeoutOrNull(timeoutMs + 4_000L) { deferred.await() }
-        if (outcome == null) {
+        val scan = withTimeoutOrNull(timeoutMs + 4_000L) { deferred.await() }
+        if (scan == null) {
             if (finished.compareAndSet(false, true)) {
                 mainHandler.post {
                     runCatching {
@@ -310,6 +345,60 @@ object StreamSniffer {
             }
             throw SnifferException("TIMEOUT", "Timed out scanning the page for playable streams.")
         }
-        return outcome.getOrThrow()
+
+        // Perform DRM manifest checks strictly off the main thread
+        val sorted = scan.candidates.sortedByDescending { it.score }
+        var foundDrm = scan.drmDetected
+        val best = withContext(Dispatchers.IO) {
+            var chosen: Candidate? = null
+            for (cand in sorted) {
+                if (cand.streamType == "hls" || cand.streamType == "dash") {
+                    if (manifestHasDrm(cand.url, cand.referer, ua)) {
+                        foundDrm = true
+                        continue
+                    }
+                }
+                chosen = cand
+                break
+            }
+            chosen
+        }
+
+        if (best == null) {
+            when {
+                foundDrm -> throw SnifferException(
+                    "DRM_PROTECTED",
+                    "This page uses DRM protection, so its stream cannot be downloaded."
+                )
+                LOGIN_REDIRECT_RE.containsMatchIn(scan.currentUrl) -> throw SnifferException(
+                    "PRIVATE_OR_AUTH",
+                    "This link redirects to a sign-in page and cannot be downloaded without authentication."
+                )
+                scan.title.lowercase(Locale.US).contains("404") ||
+                    scan.title.lowercase(Locale.US).contains("not found") -> throw SnifferException(
+                    "NOT_FOUND",
+                    "This media could not be found — it may have been deleted."
+                )
+                else -> throw SnifferException(
+                    "NO_STREAM_FOUND",
+                    "No publicly accessible .mp4, .m3u8, or .mpd stream was found."
+                )
+            }
+        }
+
+        val host = runCatching {
+            URI(scan.currentUrl).host?.removePrefix("www.")?.lowercase(Locale.US)
+        }.getOrNull().orEmpty().ifEmpty { "Web" }
+
+        return SniffedResult(
+            streamUrl = best.url,
+            streamType = best.streamType,
+            title = scan.title.ifEmpty { "Media from $host" },
+            thumbnail = scan.thumbnail,
+            platform = host,
+            referer = best.referer,
+            finalPageUrl = scan.currentUrl,
+            userAgent = ua
+        )
     }
 }
