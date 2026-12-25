@@ -1,6 +1,6 @@
 {
-  "name": "Universal Video and Audio Downloader",
-  "short_name": "Universal Video and Audio Downloader",
+  "name": "In",
+  "short_name": "In",
   "description": "Lightweight AMOLED PWA for saving publicly accessible, non-DRM video and audio links.",
   "start_url": "/",
   "scope": "/",

@@ -1,6 +1,6 @@
-/* Universal Video and Audio Downloader Service Worker — caches app shell, bypasses /api/* */
+/* In Service Worker — caches app shell, bypasses /api/* */
 
-const CACHE_NAME = "klip-shell-v4";
+const CACHE_NAME = "klip-shell-v5";
 const APP_SHELL = [
   "/",
   "/manifest.json",

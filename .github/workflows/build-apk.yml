@@ -58,10 +58,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Universal Video and Audio Downloader v1.2.2 (Latest Build)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'In v1.2.3 (Latest Build)' }}
           body: |
-            Standalone Android APK for **Universal Video and Audio Downloader v1.2.2** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
-            - Renamed the app to **Universal Video and Audio Downloader** with a clean stacked mobile header and full-width `Download` / `History` tab bar.
+            Standalone Android APK for **In v1.2.3** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
+            - Renamed the app to **In** and restored the compact single-row mobile header.
             - Includes the v1.2.1 Android 15+ status bar overlap fix (`FrameLayout` insets wrapper + `enableEdgeToEdge`) and all v1.2.0 extraction/reliability fixes.
             - Tap **Klip.apk** below to install or upgrade directly on your Android phone (`arm64-v8a`, Android 7.0+).
           files: dist/Klip.apk

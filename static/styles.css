@@ -95,8 +95,8 @@ input {
   top: 0;
   z-index: 20;
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
   padding: 8px 0 10px;
   background: rgba(0, 0, 0, 0.88);
@@ -124,16 +124,14 @@ input {
 }
 
 .brand-name {
-  font-size: 15.5px;
+  font-size: 18px;
   font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 
 /* Tab Switcher */
 .tab-bar {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
   align-items: center;
   gap: 4px;
   padding: 4px;
@@ -145,9 +143,8 @@ input {
 .tab-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
   gap: 6px;
-  min-height: 36px;
+  min-height: 34px;
   padding: 0 14px;
   border: none;
   border-radius: 14px;

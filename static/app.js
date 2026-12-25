@@ -682,7 +682,7 @@
 
     window.addEventListener("appinstalled", () => {
       els.installBanner.classList.add("hidden");
-      showToast("Universal Video and Audio Downloader installed");
+      showToast("In installed");
     });
 
     // Register service worker
