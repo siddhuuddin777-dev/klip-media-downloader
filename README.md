@@ -1,4 +1,4 @@
-# Klip
+# Universal Video and Audio Downloader
 
 A lightweight, mobile-first **Personal Media Downloader** built as an installable Progressive Web App (PWA) with a pitch-black AMOLED theme. Designed exclusively for **publicly accessible, non-DRM** video and audio URLs.
 

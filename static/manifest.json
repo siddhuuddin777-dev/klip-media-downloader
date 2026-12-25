@@ -1,6 +1,6 @@
 {
-  "name": "Klip — Personal Media Downloader",
-  "short_name": "Klip",
+  "name": "Universal Video and Audio Downloader",
+  "short_name": "Universal Video and Audio Downloader",
   "description": "Lightweight AMOLED PWA for saving publicly accessible, non-DRM video and audio links.",
   "start_url": "/",
   "scope": "/",

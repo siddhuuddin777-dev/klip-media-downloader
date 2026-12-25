@@ -58,11 +58,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Klip Android v1.2.1 (Latest Build)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Universal Video and Audio Downloader v1.2.2 (Latest Build)' }}
           body: |
-            Standalone Android APK for **Klip v1.2.1** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
-            - **Fixed status bar overlap on Android 15+:** Wrapped `WebView` in a pitch-black `FrameLayout` applying `systemBars`, `displayCutout`, and `ime` insets with `enableEdgeToEdge`.
-            - Includes all v1.2.0 fixes: fast `<1s` Instagram Reels path (`/embed/captioned/` + O(n) `contextJSON` scanner + JS-redirect `/share/` & audio-mode rescue), `FileProvider` + `MediaScanner` for Android 7–9, leak/security hardening, retry-safe subprocess IDs, YouTube client fallback, IPv4 retry for 5G+, and SSRF checks on redirects.
+            Standalone Android APK for **Universal Video and Audio Downloader v1.2.2** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
+            - Renamed the app to **Universal Video and Audio Downloader** with a clean stacked mobile header and full-width `Download` / `History` tab bar.
+            - Includes the v1.2.1 Android 15+ status bar overlap fix (`FrameLayout` insets wrapper + `enableEdgeToEdge`) and all v1.2.0 extraction/reliability fixes.
             - Tap **Klip.apk** below to install or upgrade directly on your Android phone (`arm64-v8a`, Android 7.0+).
           files: dist/Klip.apk
           prerelease: false

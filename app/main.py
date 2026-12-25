@@ -56,7 +56,7 @@ async def lifespan(_: FastAPI):
     settings.temp_dir.mkdir(parents=True, exist_ok=True)
     job_manager.cleanup_expired()
     logger.info(
-        "Klip started | yt-dlp=%s | js_runtime=%s | ffmpeg=%s",
+        "Universal Video and Audio Downloader started | yt-dlp=%s | js_runtime=%s | ffmpeg=%s",
         yt_dlp.version.__version__,
         settings.js_runtime_name or "none",
         "ok" if settings.ffmpeg_path else "missing",
@@ -66,9 +66,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Klip — Personal Media Downloader",
+    title="Universal Video and Audio Downloader",
     description="Lightweight mobile-first PWA for public, non-DRM video & audio URLs.",
-    version="1.2.0",
+    version="1.2.2",
     lifespan=lifespan,
 )
 
