@@ -58,12 +58,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Klip Android v1.1.0 (Latest Build)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Klip Android v1.2.0 (Latest Build)' }}
           body: |
-            Standalone Android APK for **Klip v1.1.0** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
-            - Fixed Instagram `contextJSON` crash (`StackOverflowError` regex replaced with O(n) scanner) & partial-read truncation bug.
-            - Fast `<1s` Instagram Reels path (`/share/` canonical + `media_id` decoder + `/embed/captioned/` direct MP4 streaming).
-            - Background `yt-dlp` auto-update on startup, YouTube client fallback, IPv4 retry for 5G+, and upgraded offscreen WebView stream sniffer.
+            Standalone Android APK for **Klip v1.2.0** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
+            - Fixed Instagram `contextJSON` `StackOverflowError` regex crash, partial-read truncation bug, and JS-redirect `/share/` resolution.
+            - Fast `<1s` Instagram Reels path (`/embed/captioned/` + direct HTTP MP4 streaming) with audio-mode & expired-CDN rescue.
+            - Fixed Android 7–9 `FileUriExposedException` (`FileProvider` + `MediaScanner`), Android 11–15 soft-keyboard overlap (`ime()` insets), Activity `WebView` leak, retry subprocess ID collisions, and hardened `WebView` file access.
+            - Background `yt-dlp` auto-update on startup, YouTube client fallback, IPv4 retry for 5G+, and SSRF checks on every redirect hop.
             - Tap **Klip.apk** below to install or upgrade directly on your Android phone (`arm64-v8a`, Android 7.0+).
           files: dist/Klip.apk
           prerelease: false

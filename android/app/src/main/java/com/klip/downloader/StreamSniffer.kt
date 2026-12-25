@@ -34,7 +34,11 @@ data class SniffedResult(
     val userAgent: String? = null
 )
 
-class SnifferException(val code: String, override val message: String) : Exception(message)
+class SnifferException(
+    val code: String,
+    override val message: String,
+    val finalPageUrl: String? = null
+) : Exception(message)
 
 /**
  * Fallback stream sniffer using an offscreen WebView to detect direct, publicly
@@ -368,20 +372,24 @@ object StreamSniffer {
             when {
                 foundDrm -> throw SnifferException(
                     "DRM_PROTECTED",
-                    "This page uses DRM protection, so its stream cannot be downloaded."
+                    "This page uses DRM protection, so its stream cannot be downloaded.",
+                    scan.currentUrl
                 )
                 LOGIN_REDIRECT_RE.containsMatchIn(scan.currentUrl) -> throw SnifferException(
                     "PRIVATE_OR_AUTH",
-                    "This link redirects to a sign-in page and cannot be downloaded without authentication."
+                    "This link redirects to a sign-in page and cannot be downloaded without authentication.",
+                    scan.currentUrl
                 )
                 scan.title.lowercase(Locale.US).contains("404") ||
                     scan.title.lowercase(Locale.US).contains("not found") -> throw SnifferException(
                     "NOT_FOUND",
-                    "This media could not be found — it may have been deleted."
+                    "This media could not be found — it may have been deleted.",
+                    scan.currentUrl
                 )
                 else -> throw SnifferException(
                     "NO_STREAM_FOUND",
-                    "No publicly accessible .mp4, .m3u8, or .mpd stream was found."
+                    "No publicly accessible .mp4, .m3u8, or .mpd stream was found.",
+                    scan.currentUrl
                 )
             }
         }

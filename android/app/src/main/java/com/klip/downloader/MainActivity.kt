@@ -18,6 +18,7 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var bridge: KlipBridge? = null
     private var pageReady = false
     private var pendingSharedUrl: String? = null
 
@@ -37,7 +38,8 @@ class MainActivity : AppCompatActivity() {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                allowFileAccess = true
+                allowFileAccess = false
+                allowContentAccess = false
                 loadsImagesAutomatically = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 textZoom = 100
@@ -52,13 +54,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            addJavascriptInterface(KlipBridge(this@MainActivity, this), "KlipNative")
+            val klipBridge = KlipBridge(this@MainActivity.applicationContext, this)
+            bridge = klipBridge
+            addJavascriptInterface(klipBridge, "KlipNative")
         }
 
-        // Prevent status bar & gesture navigation bar overlap on Android 15+ edge-to-edge
+        // Prevent status bar, cutout, gesture bar, and soft keyboard overlap on Android 11-15+
         ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
             val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
@@ -103,6 +109,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        bridge?.dispose()
+        bridge = null
         super.onDestroy()
         webView.destroy()
     }

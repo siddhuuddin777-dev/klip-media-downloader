@@ -11,8 +11,8 @@ android {
         applicationId = "com.klip.downloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         ndk {
             // Focus on arm64-v8a to keep the standalone APK compact for modern Android phones.

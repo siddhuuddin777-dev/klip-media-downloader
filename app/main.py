@@ -68,7 +68,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="Klip — Personal Media Downloader",
     description="Lightweight mobile-first PWA for public, non-DRM video & audio URLs.",
-    version="1.0.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -76,7 +76,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
     allow_headers=["*"],
 )
 

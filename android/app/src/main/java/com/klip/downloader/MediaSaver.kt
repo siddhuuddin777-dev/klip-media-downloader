@@ -3,11 +3,14 @@ package com.klip.downloader
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -50,7 +53,7 @@ object MediaSaver {
 
     /**
      * Publishes a completed temp file into Downloads/Klip/ using MediaStore on Android 10+
-     * (no storage permission needed) or direct file copy on Android 7–9.
+     * or FileProvider + MediaScanner on Android 7–9 (avoiding FileUriExposedException).
      */
     fun saveToDownloads(context: Context, sourceFile: File, desiredName: String): SavedMedia {
         val mime = mimeForFile(desiredName)
@@ -82,12 +85,19 @@ object MediaSaver {
                 throw e
             }
 
+            // Read back actual display name in case MediaStore renamed a duplicate
+            val actualName = runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: desiredName
+
             return SavedMedia(
                 uri = uri,
-                displayName = desiredName,
+                displayName = actualName,
                 mimeType = mime,
                 sizeBytes = size,
-                locationLabel = "Downloads/Klip/$desiredName"
+                locationLabel = "Downloads/Klip/$actualName"
             )
         } else {
             @Suppress("DEPRECATION")
@@ -110,7 +120,19 @@ object MediaSaver {
                     input.copyTo(out, bufferSize = 64 * 1024)
                 }
             }
-            val uri = Uri.fromFile(target)
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context.applicationContext,
+                    arrayOf(target.absolutePath),
+                    arrayOf(mime),
+                    null
+                )
+            }
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                target
+            )
             return SavedMedia(
                 uri = uri,
                 displayName = target.name,

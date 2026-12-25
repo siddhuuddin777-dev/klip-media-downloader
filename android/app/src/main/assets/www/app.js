@@ -22,6 +22,7 @@
 
   const state = {
     activeTab: "download",
+    appVersion: "",
     media: null,
     mode: "video",
     quality: "720",
@@ -414,7 +415,8 @@
       els.btnUpdateYtDlp.disabled = false;
       els.btnUpdateYtDlp.textContent = "Update";
       if (payload.version) {
-        els.engineVersion.textContent = `v1.1.0 · yt-dlp ${payload.version}`;
+        const av = state.appVersion ? `v${state.appVersion} · ` : "";
+        els.engineVersion.textContent = `${av}yt-dlp ${payload.version}`;
       }
       if (!payload.silent) {
         showToast(payload.message || "Update check finished");
@@ -520,8 +522,9 @@
     if (window.KlipNative && window.KlipNative.getEngineInfo) {
       try {
         const info = JSON.parse(window.KlipNative.getEngineInfo());
+        if (info.appVersion) state.appVersion = info.appVersion;
         if (info.ytDlpVersion) {
-          const av = info.appVersion ? `v${info.appVersion} · ` : "";
+          const av = state.appVersion ? `v${state.appVersion} · ` : "";
           els.engineVersion.textContent = `${av}yt-dlp ${info.ytDlpVersion}`;
         }
       } catch {}

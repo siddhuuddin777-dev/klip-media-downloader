@@ -16,23 +16,39 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class KlipBridge(
     private val context: Context,
-    private val webView: WebView
+    webView: WebView
 ) {
+    private val webViewRef = WeakReference(webView)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeCancelled = HashSet<String>()
+    private val activeCancelled = ConcurrentHashMap.newKeySet<String>()
+    private val activeProcessIds = ConcurrentHashMap<String, String>()
 
     init {
+        // Sweep orphaned temp job directories left behind if the app was force-stopped
+        scope.launch {
+            runCatching {
+                val root = File(context.externalCacheDir ?: context.cacheDir, "klip_jobs")
+                val cutoff = System.currentTimeMillis() - 3_600_000L
+                root.listFiles()?.forEach { child ->
+                    if (child.isDirectory && child.lastModified() < cutoff) {
+                        child.deleteRecursively()
+                    }
+                }
+            }
+        }
         KlipApp.onEngineUpdated = { newVer ->
             emit(
                 "update_result",
@@ -43,6 +59,11 @@ class KlipBridge(
                     .put("message", "Engine updated (yt-dlp $newVer)")
             )
         }
+    }
+
+    fun dispose() {
+        KlipApp.onEngineUpdated = null
+        webViewRef.clear()
     }
 
     companion object {
@@ -82,9 +103,10 @@ class KlipBridge(
     }
 
     private fun emit(event: String, payload: JSONObject) {
+        val wv = webViewRef.get() ?: return
         val js = "window.__klipNativeEvent && window.__klipNativeEvent(${JSONObject.quote(event)}, ${payload});"
-        webView.post {
-            webView.evaluateJavascript(js, null)
+        wv.post {
+            webViewRef.get()?.evaluateJavascript(js, null)
         }
     }
 
@@ -506,6 +528,7 @@ class KlipBridge(
                 if (code in listOf(301, 302, 303, 307, 308)) {
                     val loc = conn.getHeaderField("Location") ?: return false
                     current = URI(current).resolve(loc).toString()
+                    if (validateUrl(current) != null) return false
                     conn.disconnect()
                     conn = null
                     redirects++
@@ -517,22 +540,21 @@ class KlipBridge(
             if (conn == null) return false
             val total = conn.contentLengthLong
             val startMs = System.currentTimeMillis()
-            var lastEmit = 0L
+            var lastEmitMs = -120L
             var copied = 0L
 
             conn.inputStream.use { input ->
                 FileOutputStream(destFile).use { out ->
                     val buf = ByteArray(32 * 1024)
                     while (true) {
-                        val isCancelled = synchronized(activeCancelled) { jobId in activeCancelled }
-                        if (isCancelled) return false
+                        if (jobId in activeCancelled) return false
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         copied += n
                         val now = System.currentTimeMillis()
-                        if (now - lastEmit >= 120L) {
-                            lastEmit = now
+                        if (now - lastEmitMs >= 120L) {
+                            lastEmitMs = now
                             val pct = if (total > 0) (copied * 100.0 / total).coerceIn(1.0, 99.0) else 35.0
                             val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
                             val speed = formatBytes((copied / elapsedSec).toLong()) + "/s"
@@ -594,7 +616,7 @@ class KlipBridge(
         val obj = JSONObject()
         val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "bundled"
         obj.put("ytDlpVersion", version)
-        obj.put("appVersion", "1.1.0")
+        obj.put("appVersion", "1.2.0")
         obj.put("platform", "android")
         return obj.toString()
     }
@@ -606,8 +628,9 @@ class KlipBridge(
 
     @JavascriptInterface
     fun cancelDownload(jobId: String) {
-        synchronized(activeCancelled) { activeCancelled.add(jobId) }
-        runCatching { YoutubeDL.getInstance().destroyProcessById(jobId) }
+        activeCancelled.add(jobId)
+        val pid = activeProcessIds[jobId] ?: jobId
+        runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
     }
 
     @JavascriptInterface
@@ -806,6 +829,30 @@ class KlipBridge(
                 }
                 emit("info_ok", payload)
             } catch (e: SnifferException) {
+                val redirUrl = e.finalPageUrl
+                if (redirUrl != null && isInstagramUrl(redirUrl) && extractInstagramShortcode(redirUrl) != null) {
+                    val rescued = runCatching { extractInstagramEmbed(redirUrl) }.getOrNull()
+                    if (rescued != null) {
+                        emit(
+                            "info_ok",
+                            JSONObject()
+                                .put("requestId", requestId)
+                                .put("url", redirUrl)
+                                .put("stream_url", rescued.streamUrl)
+                                .put("referer", JSONObject.NULL)
+                                .put("user_agent", rescued.userAgent ?: IG_IPHONE_UA)
+                                .put("title", rescued.title)
+                                .put("thumbnail", rescued.thumbnail ?: JSONObject.NULL)
+                                .put("duration", rescued.durationSec ?: JSONObject.NULL)
+                                .put("duration_text", rescued.durationSec?.let { formatDuration(it.toLong()) } ?: JSONObject.NULL)
+                                .put("platform", "Instagram")
+                                .put("extractor", "yt-dlp")
+                                .put("stream_type", "mp4")
+                                .put("uploader", JSONObject.NULL)
+                        )
+                        return@launch
+                    }
+                }
                 emit(
                     "info_error",
                     JSONObject()
@@ -957,12 +1004,20 @@ class KlipBridge(
 
                 var lastErr = ""
                 var ydlSucceeded = false
-                for ((forceIpv4, ytAlt) in attempts) {
+                var currentTarget = targetUrl
+                var currentUa = userAgent
+                var igRefreshedOnce = false
+
+                for ((attemptIdx, pair) in attempts.withIndex()) {
+                    val (forceIpv4, ytAlt) = pair
+                    val processId = "${jobId}_$attemptIdx"
+                    activeProcessIds[jobId] = processId
                     try {
-                        val ydlReq = buildBaseYtDlpRequest(targetUrl, forceIpv4 = forceIpv4, youtubeAltClient = ytAlt).apply {
+                        val ydlReq = buildBaseYtDlpRequest(currentTarget, forceIpv4 = forceIpv4, youtubeAltClient = ytAlt).apply {
                             addOption("-o", "${jobDir.absolutePath}/output.%(ext)s")
                             if (!referer.isNullOrBlank()) addOption("--referer", referer)
-                            if (!userAgent.isNullOrBlank()) addOption("--user-agent", userAgent)
+                            val uaSnap = currentUa
+                            if (!uaSnap.isNullOrBlank()) addOption("--user-agent", uaSnap)
                             if (mode == "audio") {
                                 addOption("-f", "bestaudio/best")
                                 addOption("-x")
@@ -987,7 +1042,7 @@ class KlipBridge(
                             }
                         }
 
-                        YoutubeDL.getInstance().execute(ydlReq, jobId) { progress, etaInSeconds, line ->
+                        YoutubeDL.getInstance().execute(ydlReq, processId) { progress, etaInSeconds, line ->
                             val pct = progress.coerceIn(0f, 99f)
                             val isMerging = line.contains("Merger", ignoreCase = true) ||
                                 line.contains("ExtractAudio", ignoreCase = true) ||
@@ -1008,14 +1063,25 @@ class KlipBridge(
                         ydlSucceeded = true
                         break
                     } catch (e: Throwable) {
-                        val wasCancelled = synchronized(activeCancelled) { activeCancelled.remove(jobId) }
-                        if (wasCancelled) {
+                        if (activeCancelled.remove(jobId)) {
                             emit("download_cancelled", JSONObject().put("jobId", jobId))
                             return@launch
                         }
                         lastErr = (e.message ?: e.toString()).replace(Regex("^ERROR:\\s*"), "").trim().take(220)
+
+                        // Refresh expired Instagram CDN signature once (supports audio mode too!)
+                        if (!igRefreshedOnce && isInstagramUrl(rawUrl) && attemptIdx < attempts.lastIndex) {
+                            val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
+                            if (fresh != null) {
+                                igRefreshedOnce = true
+                                currentTarget = fresh.streamUrl
+                                currentUa = fresh.userAgent ?: IG_IPHONE_UA
+                                continue
+                            }
+                        }
+
                         val shouldRetry = (isNetworkOrTimeout(lastErr) && !forceIpv4) ||
-                            (isYoutubeUrl(targetUrl) && !ytAlt)
+                            (isYoutubeUrl(currentTarget) && !ytAlt)
                         if (!shouldRetry) break
                     }
                 }
@@ -1035,6 +1101,29 @@ class KlipBridge(
                             onProgress = emitProgress
                         )
                         if (ok && rescueFile.exists() && rescueFile.length() > 1024L) {
+                            ydlSucceeded = true
+                        }
+                    }
+                }
+
+                // Final Instagram audio rescue if CDN signature expired before single-attempt loop
+                if (!ydlSucceeded && mode == "audio" && isInstagramUrl(rawUrl) && !igRefreshedOnce) {
+                    val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
+                    if (fresh != null) {
+                        val rescuePid = "${jobId}_audio"
+                        activeProcessIds[jobId] = rescuePid
+                        runCatching {
+                            val audioReq = buildBaseYtDlpRequest(fresh.streamUrl, forceIpv4 = true).apply {
+                                addOption("-o", "${jobDir.absolutePath}/output.%(ext)s")
+                                addOption("--user-agent", fresh.userAgent ?: IG_IPHONE_UA)
+                                addOption("-f", "bestaudio/best")
+                                addOption("-x")
+                                addOption("--audio-format", audioFormat)
+                                addOption("--audio-quality", "${bitrate}K")
+                            }
+                            YoutubeDL.getInstance().execute(audioReq, rescuePid) { p, _, _ ->
+                                emitProgress(p.toDouble().coerceIn(5.0, 99.0), "Extracting audio...", "")
+                            }
                             ydlSucceeded = true
                         }
                     }
@@ -1079,8 +1168,7 @@ class KlipBridge(
                         .put("mimeType", saved.mimeType)
                 )
             } catch (e: Throwable) {
-                val wasCancelled = synchronized(activeCancelled) { activeCancelled.remove(jobId) }
-                if (wasCancelled) {
+                if (activeCancelled.remove(jobId)) {
                     emit("download_cancelled", JSONObject().put("jobId", jobId))
                     return@launch
                 }
@@ -1095,7 +1183,8 @@ class KlipBridge(
                         .put("detail", rawErr)
                 )
             } finally {
-                synchronized(activeCancelled) { activeCancelled.remove(jobId) }
+                activeCancelled.remove(jobId)
+                activeProcessIds.remove(jobId)
                 runCatching { jobDir.deleteRecursively() }
             }
         }
