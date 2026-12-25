@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Klip</title>
+  <link rel="stylesheet" href="styles.css" />
+  <style>
+    .engine-card {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 16px;
+      border-radius: 18px;
+    }
+    .engine-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .engine-title {
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+    .engine-sub {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+    }
+    .saved-location {
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-align: center;
+      word-break: break-all;
+      padding: 0 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11" />
+            <path d="m7.5 11 4.5 4.5 4.5-4.5" />
+            <path d="M5 19.5h14" />
+          </svg>
+        </div>
+        <span class="brand-name">Klip</span>
+      </div>
+
+      <nav class="tab-bar" role="tablist" aria-label="Views">
+        <button id="tab-download" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-download" type="button">
+          Download
+        </button>
+        <button id="tab-history" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-history" type="button">
+          <span>History</span>
+          <span id="history-count" class="tab-badge hidden">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="main-content">
+      <!-- DOWNLOAD PANEL -->
+      <section id="panel-download" class="panel" role="tabpanel" aria-labelledby="tab-download">
+        <div class="hero">
+          <h1 class="hero-title">Save public media.</h1>
+          <p class="hero-subtitle">Standalone yt-dlp &amp; FFmpeg on device. Public, non-DRM links only.</p>
+        </div>
+
+        <form id="fetch-form" class="card input-card" novalidate>
+          <label for="url-input" class="sr-only">Media URL</label>
+          <div class="url-row">
+            <svg class="url-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
+            <input
+              id="url-input"
+              class="url-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="https://..."
+            />
+            <button id="btn-clear-url" class="icon-btn hidden" type="button" aria-label="Clear URL">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="input-actions">
+            <button id="btn-paste" class="btn btn-secondary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+              </svg>
+              <span>Paste</span>
+            </button>
+            <button id="btn-fetch" class="btn btn-primary" type="submit">
+              <span class="btn-label">Fetch</span>
+              <span class="btn-spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
+        </form>
+
+        <div id="error-banner" class="card error-card hidden" role="alert">
+          <div class="error-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 8v4" />
+              <path d="M12 16h.01" />
+            </svg>
+          </div>
+          <div class="error-body">
+            <p id="error-title" class="error-title">Unable to load link</p>
+            <p id="error-message" class="error-message"></p>
+            <p id="error-detail" class="error-detail hidden"></p>
+          </div>
+        </div>
+
+        <div id="loading-card" class="card skeleton-card hidden">
+          <div class="skeleton-thumb shimmer"></div>
+          <div class="skeleton-lines">
+            <div class="skeleton-line short shimmer"></div>
+            <div class="skeleton-line long shimmer"></div>
+            <div class="skeleton-line mid shimmer"></div>
+          </div>
+          <p class="loading-hint">Inspecting media link with bundled yt-dlp...</p>
+        </div>
+
+        <article id="preview-card" class="card preview-card hidden">
+          <div class="thumb-wrap">
+            <img id="preview-thumb" class="preview-thumb" src="" alt="Media thumbnail" referrerpolicy="no-referrer" />
+            <div id="preview-thumb-fallback" class="thumb-fallback hidden" aria-hidden="true">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2" y="4" width="20" height="16" rx="3" />
+                <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none" />
+              </svg>
+            </div>
+            <span id="preview-duration" class="duration-pill hidden"></span>
+          </div>
+
+          <div class="preview-meta">
+            <div class="meta-chips">
+              <span id="preview-platform" class="meta-chip"></span>
+              <span id="preview-stream-type" class="meta-chip meta-chip-subtle hidden"></span>
+              <span id="preview-extractor" class="meta-chip meta-chip-subtle"></span>
+            </div>
+            <h2 id="preview-title" class="preview-title"></h2>
+            <p id="preview-uploader" class="preview-uploader hidden"></p>
+          </div>
+        </article>
+
+        <div id="format-card" class="card format-card hidden">
+          <div class="segmented" role="radiogroup" aria-label="Output mode">
+            <button id="mode-video" class="seg-btn active" type="button" role="radio" aria-checked="true" data-mode="video">
+              Video · MP4
+            </button>
+            <button id="mode-audio" class="seg-btn" type="button" role="radio" aria-checked="false" data-mode="audio">
+              Audio Only
+            </button>
+          </div>
+
+          <div id="video-options" class="option-group">
+            <span class="option-label">Quality</span>
+            <div class="pill-grid cols-4">
+              <button class="pill-btn" type="button" data-quality="360">360p</button>
+              <button class="pill-btn active" type="button" data-quality="720">720p</button>
+              <button class="pill-btn" type="button" data-quality="1080">1080p</button>
+              <button class="pill-btn" type="button" data-quality="best">Best</button>
+            </div>
+          </div>
+
+          <div id="audio-options" class="option-group hidden">
+            <span class="option-label">Format</span>
+            <div class="pill-grid cols-2">
+              <button class="pill-btn active" type="button" data-audio-format="mp3">MP3</button>
+              <button class="pill-btn" type="button" data-audio-format="m4a">M4A</button>
+            </div>
+
+            <span class="option-label spacer-top">Bitrate</span>
+            <div class="pill-grid cols-2">
+              <button class="pill-btn" type="button" data-bitrate="128">128 kbps</button>
+              <button class="pill-btn active" type="button" data-bitrate="320">320 kbps</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="action-area" class="action-area hidden">
+          <div id="progress-card" class="card progress-card hidden">
+            <div class="progress-header">
+              <div class="progress-status">
+                <span id="progress-dot" class="status-dot"></span>
+                <span id="progress-label" class="progress-label">Preparing...</span>
+              </div>
+              <span id="progress-percent" class="progress-percent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+            <div id="progress-meta" class="progress-meta hidden">
+              <span id="progress-detail"></span>
+              <span id="progress-size"></span>
+            </div>
+          </div>
+
+          <button id="btn-download" class="btn btn-primary btn-lg" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M5 20h14" />
+            </svg>
+            <span id="dl-btn-label">Download to Device</span>
+          </button>
+
+          <button id="btn-cancel-dl" class="btn btn-secondary btn-lg hidden" type="button">Cancel Download</button>
+
+          <button id="btn-open-saved" class="btn btn-success btn-lg hidden" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+            <span id="open-saved-label">Saved · Open File</span>
+          </button>
+          <p id="saved-location" class="saved-location hidden"></p>
+        </div>
+      </section>
+
+      <!-- HISTORY PANEL -->
+      <section id="panel-history" class="panel hidden" role="tabpanel" aria-labelledby="tab-history">
+        <div class="history-header">
+          <div>
+            <h1 class="hero-title history-title">History</h1>
+            <p id="history-subtitle" class="hero-subtitle">Recent downloads saved to Downloads/Klip</p>
+          </div>
+          <button id="btn-clear-history" class="btn btn-ghost hidden" type="button">Clear</button>
+        </div>
+
+        <div id="history-list" class="history-list"></div>
+
+        <div id="history-empty" class="card empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 8v4l2.5 2.5" />
+              <circle cx="12" cy="12" r="9" />
+            </svg>
+          </div>
+          <p class="empty-title">No downloads yet</p>
+          <p class="empty-sub">Files you save will appear here for quick reference.</p>
+        </div>
+
+        <!-- On-device yt-dlp engine card -->
+        <div class="card engine-card">
+          <div class="engine-info">
+            <span class="engine-title">Bundled yt-dlp &amp; FFmpeg</span>
+            <span id="engine-version" class="engine-sub">On-device extractor</span>
+          </div>
+          <button id="btn-update-ytdlp" class="btn btn-ghost" type="button">Update</button>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
