@@ -25,9 +25,10 @@
     appVersion: "",
     media: null,
     mode: "video",
-    quality: "720",
-    audioFormat: "mp3",
-    bitrate: "320",
+    videoOptions: [],
+    audioOptions: [],
+    selectedVideoIdx: -1,
+    selectedAudioIdx: -1,
     isFetching: false,
     isDownloading: false,
     currentReqId: null,
@@ -69,8 +70,11 @@
     previewUploader: $("preview-uploader"),
 
     formatCard: $("format-card"),
-    videoOptions: $("video-options"),
-    audioOptions: $("audio-options"),
+    modeVideo: $("mode-video"),
+    modeAudio: $("mode-audio"),
+    qualityLabel: $("quality-label"),
+    qualityChips: $("quality-chips"),
+    qualityMeta: $("quality-meta"),
 
     actionArea: $("action-area"),
     progressCard: $("progress-card"),
@@ -282,16 +286,128 @@
     els.dlBtnLabel.textContent = "Download to Device";
   }
 
+  function getSelectedOption() {
+    if (state.mode === "video") {
+      return state.selectedVideoIdx >= 0 ? state.videoOptions[state.selectedVideoIdx] || null : null;
+    }
+    return state.selectedAudioIdx >= 0 ? state.audioOptions[state.selectedAudioIdx] || null : null;
+  }
+
+  function syncModeButtons() {
+    const isVideo = state.mode === "video";
+    els.modeVideo.classList.toggle("active", isVideo);
+    els.modeAudio.classList.toggle("active", !isVideo);
+    els.modeVideo.setAttribute("aria-checked", String(isVideo));
+    els.modeAudio.setAttribute("aria-checked", String(!isVideo));
+    els.modeVideo.disabled = state.isFetching;
+    els.modeAudio.disabled = state.isFetching;
+  }
+
+  function renderQualityLoading() {
+    els.qualityLabel.textContent = state.mode === "video" ? "Quality" : "Audio Quality";
+    els.qualityChips.className = "pill-grid cols-3";
+    els.qualityChips.innerHTML =
+      '<div class="pill-skeleton shimmer" aria-hidden="true"></div>' +
+      '<div class="pill-skeleton shimmer" aria-hidden="true"></div>' +
+      '<div class="pill-skeleton shimmer" aria-hidden="true"></div>';
+    els.qualityMeta.textContent = "Detecting available streams...";
+    els.qualityMeta.classList.remove("hidden");
+  }
+
+  function gridClassForCount(count, isVideo) {
+    if (count <= 1) return "pill-grid cols-1";
+    if (!isVideo) return "pill-grid cols-2";
+    if (count === 2) return "pill-grid cols-2";
+    if (count === 3) return "pill-grid cols-3";
+    if (count === 4) return "pill-grid cols-4";
+    if (count <= 6) return "pill-grid cols-3";
+    return "pill-grid cols-4";
+  }
+
+  function renderQualityChips() {
+    if (state.isFetching) {
+      renderQualityLoading();
+      return;
+    }
+    const isVideo = state.mode === "video";
+    const list = isVideo ? state.videoOptions : state.audioOptions;
+    const selectedIdx = isVideo ? state.selectedVideoIdx : state.selectedAudioIdx;
+
+    els.qualityLabel.textContent = isVideo ? "Quality" : "Audio Quality";
+
+    if (!list.length) {
+      els.qualityChips.className = "pill-grid cols-1";
+      els.qualityChips.innerHTML = `<div class="quality-empty">${
+        isVideo ? "No video stream available for this link." : "No audio track available for this link."
+      }</div>`;
+      els.qualityMeta.textContent = "";
+      els.qualityMeta.classList.add("hidden");
+      if (!state.isDownloading) els.btnDownload.disabled = true;
+      return;
+    }
+
+    if (!state.isDownloading) els.btnDownload.disabled = false;
+    els.qualityChips.className = gridClassForCount(list.length, isVideo);
+    els.qualityChips.innerHTML = list
+      .map((opt, idx) => {
+        const active = idx === selectedIdx;
+        return `<button class="pill-btn${active ? " active" : ""}" type="button" role="radio" aria-checked="${active}" data-option-idx="${idx}" title="${escapeHtml(opt.detail || opt.label)}">${escapeHtml(opt.label)}</button>`;
+      })
+      .join("");
+
+    els.qualityChips.querySelectorAll("[data-option-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.optionIdx);
+        if (isVideo) state.selectedVideoIdx = idx;
+        else state.selectedAudioIdx = idx;
+        renderQualityChips();
+        if (!state.isDownloading) resetDownloadUI();
+      });
+    });
+
+    const chosen = list[selectedIdx];
+    const metaText = chosen && chosen.detail ? chosen.detail : "";
+    if (metaText) {
+      els.qualityMeta.textContent = metaText;
+      els.qualityMeta.classList.remove("hidden");
+    } else {
+      els.qualityMeta.textContent = "";
+      els.qualityMeta.classList.add("hidden");
+    }
+  }
+
+  function applyFetchedFormats(info) {
+    const fmts = info.formats || {};
+    state.videoOptions = Array.isArray(fmts.video_options) ? fmts.video_options : [];
+    state.audioOptions = Array.isArray(fmts.audio_options) ? fmts.audio_options : [];
+
+    // Auto-select highest available resolution / audio quality (arrays arrive sorted lowest -> highest)
+    state.selectedVideoIdx = state.videoOptions.length ? state.videoOptions.length - 1 : -1;
+    state.selectedAudioIdx = state.audioOptions.length ? state.audioOptions.length - 1 : -1;
+
+    if (state.videoOptions.length > 0) {
+      state.mode = "video";
+    } else if (state.audioOptions.length > 0) {
+      state.mode = "audio";
+    } else {
+      state.mode = "video";
+    }
+    syncModeButtons();
+    renderQualityChips();
+  }
+
   function setFetching(loading) {
     state.isFetching = loading;
     els.btnFetch.disabled = loading;
     els.fetchLabel.textContent = loading ? "Fetching" : "Fetch";
     els.fetchSpinner.classList.toggle("hidden", !loading);
     els.loadingCard.classList.toggle("hidden", !loading);
+    syncModeButtons();
     if (loading) {
       els.previewCard.classList.add("hidden");
-      els.formatCard.classList.add("hidden");
       els.actionArea.classList.add("hidden");
+      els.formatCard.classList.remove("hidden");
+      renderQualityLoading();
       resetDownloadUI();
     }
   }
@@ -339,6 +455,7 @@
     els.previewCard.classList.remove("hidden");
     els.formatCard.classList.remove("hidden");
     els.actionArea.classList.remove("hidden");
+    applyFetchedFormats(info);
   }
 
   function fetchInfo(rawUrl) {
@@ -362,12 +479,14 @@
       window.KlipNative.fetchInfo(reqId, url);
     } else {
       setFetching(false);
+      els.formatCard.classList.add("hidden");
       showError("MISSING_DEPENDENCY", "Native Android engine not available.");
     }
   }
 
   function startDownload() {
-    if (!state.media || state.isDownloading) return;
+    const selected = getSelectedOption();
+    if (!state.media || state.isDownloading || !selected) return;
     hideError();
     resetDownloadUI();
     state.isDownloading = true;
@@ -384,14 +503,19 @@
     const payload = {
       jobId,
       url: state.media.url,
-      streamUrl: state.media.stream_url || null,
+      streamUrl: selected.stream_url || state.media.stream_url || null,
       referer: state.media.referer || null,
       userAgent: state.media.user_agent || null,
       title: state.media.title || "media",
       mode: state.mode,
-      quality: state.quality,
-      audio_format: state.audioFormat,
-      bitrate: state.bitrate,
+      quality: state.mode === "video" && selected.height ? String(selected.height) : "",
+      audio_format: state.mode === "audio" ? selected.ext || "m4a" : "",
+      bitrate: state.mode === "audio" && selected.bitrate ? String(selected.bitrate) : "",
+      format_id: selected.id || null,
+      format_selector: selected.selector || null,
+      fallback_selector: selected.fallback_selector || null,
+      format_label: selected.label || null,
+      is_muxed_audio: state.mode === "audio" ? Boolean(selected.is_muxed) : false,
     };
 
     if (window.KlipNative) {
@@ -425,6 +549,7 @@
     }
 
     if (event === "info_ok" && payload.requestId === state.currentReqId) {
+      state.isFetching = false;
       setFetching(false);
       renderPreview(payload);
       return;
@@ -432,6 +557,7 @@
 
     if (event === "info_error" && payload.requestId === state.currentReqId) {
       setFetching(false);
+      els.formatCard.classList.add("hidden");
       showError(payload.error, payload.message, payload.detail);
       return;
     }
@@ -504,6 +630,7 @@
     const buttons = document.querySelectorAll(selector);
     buttons.forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (btn.disabled) return;
         buttons.forEach((b) => {
           b.classList.remove("active");
           b.setAttribute("aria-checked", "false");
@@ -562,13 +689,8 @@
 
     bindRadioGroup("#format-card .seg-btn", (btn) => {
       state.mode = btn.dataset.mode;
-      const isVideo = state.mode === "video";
-      els.videoOptions.classList.toggle("hidden", !isVideo);
-      els.audioOptions.classList.toggle("hidden", isVideo);
+      renderQualityChips();
     });
-    bindRadioGroup("[data-quality]", (btn) => (state.quality = btn.dataset.quality));
-    bindRadioGroup("[data-audio-format]", (btn) => (state.audioFormat = btn.dataset.audioFormat));
-    bindRadioGroup("[data-bitrate]", (btn) => (state.bitrate = btn.dataset.bitrate));
 
     els.btnDownload.addEventListener("click", startDownload);
     els.btnCancelDl.addEventListener("click", () => {

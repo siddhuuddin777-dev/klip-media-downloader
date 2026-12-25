@@ -6,10 +6,13 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.mapper.VideoFormat
+import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
@@ -99,6 +102,8 @@ class KlipBridge(
         private const val IG_IPHONE_UA =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         private const val CURL_UA = "curl/8.5.0"
+        private val SAFE_SELECTOR_RE = Regex("""^[A-Za-z0-9_.\-+/:=\[\]<> ,()]{1,256}$""")
+        private val SKIP_EXTS = setOf("mhtml", "jpg", "jpeg", "png", "webp", "gif", "vtt", "srt", "ass", "ttml")
         private const val FB_BOT_UA = "facebookexternalhit/1.1"
     }
 
@@ -348,6 +353,7 @@ class KlipBridge(
                 if (media != null) {
                     var videoUrl = media.optString("video_url", "").takeIf { it.isNotBlank() && it != "null" }
                     var durationSec = media.optDouble("video_duration", -1.0).takeIf { it > 0.0 }
+                    var dims = media.optJSONObject("dimensions")
 
                     if (videoUrl == null) {
                         val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
@@ -358,6 +364,7 @@ class KlipBridge(
                                     val c = node.optString("video_url", "")
                                     if (c.isNotBlank() && c != "null") {
                                         videoUrl = c
+                                        dims = node.optJSONObject("dimensions") ?: dims
                                         if (durationSec == null) {
                                             durationSec = node.optDouble("video_duration", -1.0).takeIf { it > 0.0 }
                                         }
@@ -392,6 +399,8 @@ class KlipBridge(
                             owner.isNotEmpty() -> "Instagram Reel by @$owner"
                             else -> "Instagram Reel"
                         }
+                        val width = dims?.optInt("width", 0)?.takeIf { it > 0 }
+                        val height = dims?.optInt("height", 0)?.takeIf { it > 0 }
                         return SniffedResult(
                             streamUrl = videoUrl,
                             streamType = "mp4",
@@ -401,7 +410,9 @@ class KlipBridge(
                             referer = null,
                             finalPageUrl = pageUrl,
                             durationSec = durationSec,
-                            userAgent = ua
+                            userAgent = ua,
+                            width = width,
+                            height = height
                         )
                     }
                 }
@@ -598,6 +609,272 @@ class KlipBridge(
         return listOf("timed out", "timeout", "connection", "unreachable", "network", "errno 101", "reset by peer").any { lower.contains(it) }
     }
 
+    private fun sanitizeSelector(raw: String?): String? {
+        val s = raw?.trim().orEmpty()
+        return if (s.isNotEmpty() && SAFE_SELECTOR_RE.matches(s)) s else null
+    }
+
+    private fun resolutionTier(width: Int?, height: Int?): Int? {
+        val w = width?.takeIf { it > 0 }
+        val h = height?.takeIf { it > 0 }
+        return when {
+            w != null && h != null -> minOf(w, h)
+            h != null -> h
+            w != null -> w
+            else -> null
+        }
+    }
+
+    private fun resolutionLabel(tier: Int?, fallbackExt: String = "MP4"): String {
+        if (tier == null || tier <= 0) return fallbackExt.uppercase(Locale.US)
+        return when {
+            tier >= 4320 -> "8K"
+            tier == 2160 -> "4K"
+            else -> "${tier}p"
+        }
+    }
+
+    private fun friendlyVideoCodec(vcodec: String?): String? {
+        val vc = vcodec?.lowercase(Locale.US)?.trim().orEmpty()
+        if (vc.isEmpty() || vc == "none") return null
+        return when {
+            vc.startsWith("avc1") || vc.startsWith("avc3") || vc.startsWith("h264") -> "H.264"
+            vc.startsWith("hev1") || vc.startsWith("hvc1") || vc.startsWith("hevc") || vc.startsWith("h265") -> "HEVC"
+            vc.startsWith("vp09") || vc.startsWith("vp9") -> "VP9"
+            vc.startsWith("vp8") -> "VP8"
+            vc.startsWith("av01") || vc.startsWith("av1") -> "AV1"
+            else -> vcodec!!.substringBefore('.').uppercase(Locale.US).take(8)
+        }
+    }
+
+    private fun friendlyAudioFormat(ext: String?, acodec: String?): Pair<String, String> {
+        val e = ext?.lowercase(Locale.US)?.trim().orEmpty()
+        val ac = acodec?.lowercase(Locale.US)?.trim().orEmpty()
+        return when {
+            ac.startsWith("opus") -> "opus" to "Opus"
+            ac.startsWith("mp4a") || ac.startsWith("aac") || e == "m4a" || e == "aac" -> "m4a" to "M4A"
+            ac.startsWith("mp3") || e == "mp3" -> "mp3" to "MP3"
+            ac.startsWith("flac") || e == "flac" -> "flac" to "FLAC"
+            ac.startsWith("vorbis") || e == "ogg" -> "ogg" to "OGG"
+            e == "wav" || ac.startsWith("pcm") -> "wav" to "WAV"
+            e == "webm" -> if (ac.contains("opus")) "opus" to "Opus" else "webm" to "WebM"
+            e in setOf("mp4", "mkv", "mov", "ts") -> "m4a" to "M4A"
+            e.isNotEmpty() -> e to e.uppercase(Locale.US)
+            else -> "m4a" to "M4A"
+        }
+    }
+
+    private fun estimateSizeBytes(f: VideoFormat, durationSec: Int): Long? {
+        val exact = f.fileSize.takeIf { it > 0L } ?: f.fileSizeApproximate.takeIf { it > 0L }
+        if (exact != null) return exact
+        val br = f.tbr.takeIf { it > 0 } ?: f.abr.takeIf { it > 0 } ?: return null
+        return if (durationSec > 0) (br * 1000.0 / 8.0 * durationSec).toLong() else null
+    }
+
+    private fun buildFormatSummaryForSingleMp4(
+        streamUrl: String,
+        width: Int? = null,
+        height: Int? = null,
+        streamType: String = "mp4"
+    ): JSONObject {
+        val tier = resolutionTier(width, height)
+        val vLabel = resolutionLabel(tier, if (streamType == "hls") "MP4" else streamType)
+        val vDetails = mutableListOf<String>()
+        if (width != null && height != null && width > 0 && height > 0) vDetails.add("${width}×${height}")
+        vDetails.add(if (streamType == "hls") "HLS · MP4" else "MP4")
+
+        val videoArr = JSONArray().put(
+            JSONObject()
+                .put("id", if (tier != null) "direct-$tier" else "direct-mp4")
+                .put("label", vLabel)
+                .put("height", tier ?: JSONObject.NULL)
+                .put("width", width ?: JSONObject.NULL)
+                .put("actual_height", height ?: JSONObject.NULL)
+                .put("ext", "mp4")
+                .put("has_audio", true)
+                .put("stream_url", streamUrl)
+                .put("detail", vDetails.joinToString(" · "))
+        )
+        val audioArr = JSONArray().put(
+            JSONObject()
+                .put("id", "direct-a-m4a")
+                .put("label", "M4A")
+                .put("ext", "m4a")
+                .put("codec", "M4A")
+                .put("stream_url", streamUrl)
+                .put("is_muxed", true)
+                .put("detail", "M4A · From video")
+        )
+        return JSONObject()
+            .put("video_options", videoArr)
+            .put("audio_options", audioArr)
+    }
+
+    private data class RankedVideo(val score: List<Long>, val json: JSONObject)
+    private data class RankedAudio(val score: List<Long>, val bitrate: Int, val codec: String, val id: String, val json: JSONObject)
+
+    private fun buildFormatSummaryFromYtDlp(info: VideoInfo): JSONObject {
+        val formats = info.formats.orEmpty()
+        val durationSec = info.duration.takeIf { it > 0 } ?: 0
+        val allIds = formats.mapNotNull { it.formatId?.trim() }.toSet()
+
+        val videoByTier = sortedMapOf<Int, RankedVideo>()
+        var dimensionlessVideo: RankedVideo? = null
+        val audioDedicated = HashMap<Pair<String, Int>, RankedAudio>()
+        val audioMuxed = HashMap<Pair<String, Int>, RankedAudio>()
+
+        for (f in formats) {
+            val ext = f.ext?.lowercase(Locale.US)?.trim().orEmpty()
+            val note = f.formatNote?.lowercase(Locale.US).orEmpty()
+            if (ext in SKIP_EXTS || note.contains("storyboard")) continue
+
+            val fid = f.formatId?.trim().orEmpty()
+            val vcRaw = f.vcodec
+            val acRaw = f.acodec
+            val vc = vcRaw?.lowercase(Locale.US)?.trim().orEmpty()
+            val ac = acRaw?.lowercase(Locale.US)?.trim().orEmpty()
+            val w = f.width.takeIf { it > 0 }
+            val h = f.height.takeIf { it > 0 }
+            val audioOnlyExt = ext in setOf("m4a", "mp3", "opus", "ogg", "flac", "wav", "aac")
+            val hasVideo = (vcRaw != null && vc != "none") || (vcRaw == null && (w != null || h != null) && !audioOnlyExt)
+            val hasAudio = acRaw != null && ac != "none"
+            val fps = f.fps.takeIf { it > 0 }
+            val tbr = f.tbr.takeIf { it > 0 } ?: 0
+            val abrRaw = f.abr.takeIf { it > 0 } ?: 0
+            val abr = if (abrRaw > 0) abrRaw else if (!hasVideo && tbr > 0) tbr else 0
+            val sizeEst = estimateSizeBytes(f, durationSec)
+            val hasRealSize = if (f.fileSize > 0L || f.fileSizeApproximate > 0L) 1L else 0L
+            val isHls = f.manifestUrl?.lowercase(Locale.US)?.contains(".m3u8") == true ||
+                f.url?.lowercase(Locale.US)?.contains(".m3u8") == true
+
+            if (hasVideo) {
+                val tier = resolutionTier(w, h)
+                val vCodecLabel = friendlyVideoCodec(vc)
+                val isMp4 = if (ext == "mp4") 1L else 0L
+                val isH264 = if (vCodecLabel == "H.264") 1L else 0L
+                val notSizelessHls = if (isHls && hasRealSize == 0L) 0L else 1L
+                val score = listOf(isMp4, isH264, notSizelessHls, (fps ?: 0).toLong(), tbr.toLong(), sizeEst ?: 0L)
+
+                val selector = when {
+                    fid.isEmpty() -> JSONObject.NULL
+                    hasAudio -> fid
+                    else -> "$fid+bestaudio[ext=m4a]/$fid+bestaudio/$fid"
+                }
+                val fallbackSel = if (tier != null) {
+                    "bestvideo[height=$tier]+bestaudio/" +
+                        "bestvideo[width=$tier][height>=$tier]+bestaudio/" +
+                        "best[height=$tier]/best[width=$tier][height>=$tier]"
+                } else {
+                    JSONObject.NULL
+                }
+
+                val details = mutableListOf<String>()
+                if (w != null && h != null) details.add("${w}×${h}")
+                details.add(if (ext == "mp4") "MP4" else ext.uppercase(Locale.US).ifEmpty { "MP4" })
+                if (vCodecLabel != null) details.add(vCodecLabel)
+                if (fps != null && fps >= 50) details.add("${fps}fps")
+                if (sizeEst != null) details.add("~${formatBytes(sizeEst)}")
+
+                val vJson = JSONObject()
+                    .put("id", fid.ifEmpty { "v-${tier ?: "src"}" })
+                    .put("label", resolutionLabel(tier, ext.ifEmpty { "mp4" }))
+                    .put("height", tier ?: JSONObject.NULL)
+                    .put("width", w ?: JSONObject.NULL)
+                    .put("actual_height", h ?: JSONObject.NULL)
+                    .put("fps", fps ?: JSONObject.NULL)
+                    .put("ext", "mp4")
+                    .put("codec", vCodecLabel ?: JSONObject.NULL)
+                    .put("has_audio", hasAudio)
+                    .put("selector", selector)
+                    .put("fallback_selector", fallbackSel)
+                    .put("filesize", sizeEst ?: JSONObject.NULL)
+                    .put("detail", details.joinToString(" · "))
+
+                if (tier != null) {
+                    val prev = videoByTier[tier]
+                    if (prev == null || compareScore(score, prev.score) > 0) {
+                        videoByTier[tier] = RankedVideo(score, vJson)
+                    }
+                } else {
+                    val prev = dimensionlessVideo
+                    if (prev == null || compareScore(score, prev.score) > 0) {
+                        dimensionlessVideo = RankedVideo(score, vJson)
+                    }
+                }
+            }
+
+            val isAudioOnly = !hasVideo && !(acRaw == null && abr <= 0 && ext == "mp4")
+            if (isAudioOnly || (hasVideo && hasAudio)) {
+                if (isAudioOnly && fid.endsWith("-drc") && fid.removeSuffix("-drc") in allIds) continue
+                val isDrc = if (fid.endsWith("-drc") || note.contains("drc")) 1L else 0L
+                val (targetExt, codecLabel) = friendlyAudioFormat(ext, ac)
+                val br = if (isAudioOnly) abr.takeIf { it > 0 } else abrRaw.takeIf { it > 0 }
+                val key = targetExt to (br ?: 0)
+                val aScore = listOf(1L - isDrc, hasRealSize, if (isHls && hasRealSize == 0L) 0L else 1L, (br ?: 0).toLong())
+
+                val details = mutableListOf(codecLabel)
+                if (br != null) details.add("$br kbps")
+                if (sizeEst != null && isAudioOnly) details.add("~${formatBytes(sizeEst)}")
+                else if (!isAudioOnly) details.add("From video")
+
+                val aJson = JSONObject()
+                    .put("id", fid.ifEmpty { "a-$targetExt-${br ?: 0}" })
+                    .put("label", if (br != null) "$br kbps · $codecLabel" else codecLabel)
+                    .put("bitrate", br ?: JSONObject.NULL)
+                    .put("ext", targetExt)
+                    .put("codec", codecLabel)
+                    .put("selector", fid.ifEmpty { JSONObject.NULL })
+                    .put("fallback_selector", "bestaudio[ext=$targetExt]/bestaudio")
+                    .put("filesize", if (isAudioOnly && sizeEst != null) sizeEst else JSONObject.NULL)
+                    .put("is_muxed", !isAudioOnly)
+                    .put("detail", details.joinToString(" · "))
+
+                val bucket = if (isAudioOnly) audioDedicated else audioMuxed
+                val prev = bucket[key]
+                if (prev == null || compareScore(aScore, prev.score) > 0) {
+                    bucket[key] = RankedAudio(aScore, br ?: 0, codecLabel, fid, aJson)
+                }
+            }
+        }
+
+        val videoArr = JSONArray()
+        if (videoByTier.isNotEmpty()) {
+            videoByTier.values.forEach { videoArr.put(it.json) }
+        } else if (dimensionlessVideo != null) {
+            videoArr.put(dimensionlessVideo.json)
+        } else if (info.width > 0 || info.height > 0 || !info.ext.isNullOrBlank()) {
+            val tier = resolutionTier(info.width.takeIf { it > 0 }, info.height.takeIf { it > 0 })
+            val fid = info.formatId?.takeIf { it.isNotBlank() }
+            videoArr.put(
+                JSONObject()
+                    .put("id", fid ?: "direct")
+                    .put("label", resolutionLabel(tier, info.ext ?: "mp4"))
+                    .put("height", tier ?: JSONObject.NULL)
+                    .put("ext", "mp4")
+                    .put("has_audio", true)
+                    .put("selector", fid ?: JSONObject.NULL)
+                    .put("detail", if (info.width > 0 && info.height > 0) "${info.width}×${info.height} · MP4" else "MP4")
+            )
+        }
+
+        val chosenAudio = if (audioDedicated.isNotEmpty()) audioDedicated else audioMuxed
+        val audioArr = JSONArray()
+        chosenAudio.values
+            .sortedWith(compareBy({ it.bitrate }, { it.codec }, { it.id }))
+            .forEach { audioArr.put(it.json) }
+
+        return JSONObject()
+            .put("video_options", videoArr)
+            .put("audio_options", audioArr)
+    }
+
+    private fun compareScore(a: List<Long>, b: List<Long>): Int {
+        for (i in 0 until minOf(a.size, b.size)) {
+            if (a[i] != b[i]) return a[i].compareTo(b[i])
+        }
+        return 0
+    }
+
     @JavascriptInterface
     fun isNative(): Boolean = true
 
@@ -616,7 +893,7 @@ class KlipBridge(
         val obj = JSONObject()
         val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "bundled"
         obj.put("ytDlpVersion", version)
-        obj.put("appVersion", "1.2.0")
+        obj.put("appVersion", "1.2.4")
         obj.put("platform", "android")
         return obj.toString()
     }
@@ -698,6 +975,7 @@ class KlipBridge(
                 try {
                     val ig = extractInstagramEmbed(resolvedUrl)
                     if (ig != null) {
+                        val igFormats = buildFormatSummaryForSingleMp4(ig.streamUrl, ig.width, ig.height, "mp4")
                         val payload = JSONObject().apply {
                             put("requestId", requestId)
                             put("url", resolvedUrl)
@@ -712,6 +990,7 @@ class KlipBridge(
                             put("extractor", "yt-dlp")
                             put("stream_type", "mp4")
                             put("uploader", JSONObject.NULL)
+                            put("formats", igFormats)
                         }
                         emit("info_ok", payload)
                         return@launch
@@ -759,6 +1038,7 @@ class KlipBridge(
                     val req = buildBaseYtDlpRequest(resolvedUrl, forceIpv4 = forceIpv4, youtubeAltClient = ytAlt)
                     val info = YoutubeDL.getInstance().getInfo(req)
                     val durationSec = info.duration.takeIf { it > 0 }
+                    val formatsJson = buildFormatSummaryFromYtDlp(info)
                     val payload = JSONObject().apply {
                         put("requestId", requestId)
                         put("url", resolvedUrl)
@@ -770,6 +1050,7 @@ class KlipBridge(
                         put("extractor", "yt-dlp")
                         put("stream_type", info.ext?.lowercase(Locale.US) ?: "media")
                         put("uploader", info.uploader ?: JSONObject.NULL)
+                        put("formats", formatsJson)
                     }
                     emit("info_ok", payload)
                     succeeded = true
@@ -812,6 +1093,8 @@ class KlipBridge(
                     pageUrl = snifferUrl,
                     useIphoneUa = isInstagramUrl(snifferUrl)
                 )
+                val sniffedFormats = sniffed.formatsJson
+                    ?: buildFormatSummaryForSingleMp4(sniffed.streamUrl, sniffed.width, sniffed.height, sniffed.streamType)
                 val payload = JSONObject().apply {
                     put("requestId", requestId)
                     put("url", sniffed.finalPageUrl ?: resolvedUrl)
@@ -826,6 +1109,7 @@ class KlipBridge(
                     put("extractor", "sniffer")
                     put("stream_type", sniffed.streamType)
                     put("uploader", JSONObject.NULL)
+                    put("formats", sniffedFormats)
                 }
                 emit("info_ok", payload)
             } catch (e: SnifferException) {
@@ -833,6 +1117,7 @@ class KlipBridge(
                 if (redirUrl != null && isInstagramUrl(redirUrl) && extractInstagramShortcode(redirUrl) != null) {
                     val rescued = runCatching { extractInstagramEmbed(redirUrl) }.getOrNull()
                     if (rescued != null) {
+                        val igFormats = buildFormatSummaryForSingleMp4(rescued.streamUrl, rescued.width, rescued.height, "mp4")
                         emit(
                             "info_ok",
                             JSONObject()
@@ -849,6 +1134,7 @@ class KlipBridge(
                                 .put("extractor", "yt-dlp")
                                 .put("stream_type", "mp4")
                                 .put("uploader", JSONObject.NULL)
+                                .put("formats", igFormats)
                         )
                         return@launch
                     }
@@ -885,9 +1171,15 @@ class KlipBridge(
             val userAgent = reqJson.optString("userAgent", "").takeIf { it.isNotBlank() && it != "null" }
             val titleHint = reqJson.optString("title", "media").ifBlank { "media" }
             val mode = reqJson.optString("mode", "video")
-            val quality = reqJson.optString("quality", "720")
-            val audioFormat = reqJson.optString("audio_format", "mp3")
-            val bitrate = reqJson.optString("bitrate", "320")
+            val quality = reqJson.optString("quality", "")
+            val audioFormatRaw = reqJson.optString("audio_format", "m4a").lowercase(Locale.US).trim().removePrefix(".")
+            val audioFormat = if (audioFormatRaw in setOf("m4a", "mp3", "opus", "ogg", "flac", "wav", "aac", "webm")) audioFormatRaw else "m4a"
+            val bitrate = reqJson.optString("bitrate", "").trim()
+            val formatId = sanitizeSelector(reqJson.optString("format_id", "").takeIf { it != "null" })
+            val formatSelector = sanitizeSelector(reqJson.optString("format_selector", "").takeIf { it != "null" })
+            val fallbackSelector = sanitizeSelector(reqJson.optString("fallback_selector", "").takeIf { it != "null" })
+            val requestedLabel = reqJson.optString("format_label", "").takeIf { it.isNotBlank() && it != "null" }?.trim()?.take(48)
+            val isMuxedAudio = reqJson.optBoolean("is_muxed_audio", false)
             val targetRaw = streamUrl ?: rawUrl
 
             val validationError = validateUrl(targetRaw)
@@ -902,10 +1194,11 @@ class KlipBridge(
             val baseTmp = context.externalCacheDir ?: context.cacheDir
             val jobDir = File(baseTmp, "klip_jobs/$jobId").apply { mkdirs() }
             val targetExt = if (mode == "audio") audioFormat else "mp4"
-            val formatLabel = if (mode == "audio") {
-                "${audioFormat.uppercase(Locale.US)} · ${bitrate}k"
-            } else {
-                if (quality == "best") "MP4 · Best" else "MP4 · ${quality}p"
+            val formatLabel = when {
+                requestedLabel != null -> if (mode == "audio" || requestedLabel.uppercase(Locale.US).contains("MP4")) requestedLabel else "MP4 · $requestedLabel"
+                mode == "audio" -> if (bitrate.isNotEmpty()) "$bitrate kbps · ${audioFormat.uppercase(Locale.US)}" else audioFormat.uppercase(Locale.US)
+                quality.toIntOrNull() != null -> "MP4 · ${resolutionLabel(quality.toInt())}"
+                else -> "MP4"
             }
 
             val emitProgress: (Double, String, String) -> Unit = { pct, phase, detail ->
@@ -920,11 +1213,11 @@ class KlipBridge(
             }
 
             try {
-                // Fast direct HTTP path for progressive MP4 streams (instant Instagram Reel downloads!)
+                // Fast direct HTTP path for exact progressive MP4 streams (instant Instagram Reel downloads!)
                 val isDirectMp4 = streamUrl != null &&
                     mode == "video" &&
                     (streamUrl.lowercase(Locale.US).contains(".mp4") || isInstagramUrl(rawUrl)) &&
-                    (quality == "720" || quality == "best")
+                    !streamUrl.lowercase(Locale.US).contains(".m3u8")
 
                 if (isDirectMp4 && streamUrl != null) {
                     emitProgress(5.0, "Downloading video...", "")
@@ -939,7 +1232,7 @@ class KlipBridge(
                     )
 
                     // If CDN signature expired, refresh Instagram embed once and retry directly
-                    if (!ok && !synchronized(activeCancelled) { jobId in activeCancelled } && isInstagramUrl(rawUrl)) {
+                    if (!ok && jobId !in activeCancelled && isInstagramUrl(rawUrl)) {
                         val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
                         if (fresh != null) {
                             ok = downloadDirectHttp(
@@ -953,7 +1246,7 @@ class KlipBridge(
                         }
                     }
 
-                    if (synchronized(activeCancelled) { jobId in activeCancelled }) {
+                    if (jobId in activeCancelled) {
                         emit("download_cancelled", JSONObject().put("jobId", jobId))
                         return@launch
                     }
@@ -1019,25 +1312,42 @@ class KlipBridge(
                             val uaSnap = currentUa
                             if (!uaSnap.isNullOrBlank()) addOption("--user-agent", uaSnap)
                             if (mode == "audio") {
-                                addOption("-f", "bestaudio/best")
-                                addOption("-x")
-                                addOption("--audio-format", audioFormat)
-                                addOption("--audio-quality", "${bitrate}K")
-                            } else {
-                                val fmt = if (quality == "best") {
-                                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
-                                } else {
-                                    val h = quality.toIntOrNull() ?: 720
-                                    val maxLong = (h * 16 / 9) + 16
-                                    "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/" +
-                                        "bestvideo[width<=$h][height<=$maxLong][ext=mp4]+bestaudio[ext=m4a]/" +
-                                        "bestvideo[height<=$h]+bestaudio/" +
-                                        "bestvideo[width<=$h][height<=$maxLong]+bestaudio/" +
-                                        "best[height<=$h][ext=mp4]/best[height<=$h]/" +
-                                        "best[width<=$h][height<=$maxLong]/" +
-                                        "bestvideo+bestaudio/best"
+                                if (streamUrl == null) {
+                                    val audioSel = when {
+                                        ytAlt && fallbackSelector != null -> fallbackSelector
+                                        formatSelector != null -> formatSelector
+                                        formatId != null -> formatId
+                                        else -> "bestaudio/best"
+                                    }
+                                    addOption("-f", audioSel)
                                 }
-                                addOption("-f", fmt)
+                                if (streamUrl != null || isMuxedAudio || audioFormat in setOf("opus", "mp3")) {
+                                    addOption("-x")
+                                    addOption("--audio-format", audioFormat)
+                                    if ((streamUrl != null || isMuxedAudio) && bitrate.toIntOrNull() != null) {
+                                        addOption("--audio-quality", "${bitrate}K")
+                                    }
+                                }
+                            } else {
+                                if (streamUrl == null) {
+                                    val fmt = when {
+                                        ytAlt && fallbackSelector != null -> fallbackSelector
+                                        formatSelector != null -> formatSelector
+                                        formatId != null -> "$formatId+bestaudio[ext=m4a]/$formatId+bestaudio/$formatId"
+                                        quality.toIntOrNull() != null -> {
+                                            val h = quality.toInt()
+                                            val maxLong = (h * 16 / 9) + 16
+                                            "bestvideo[height=$h][ext=mp4]+bestaudio[ext=m4a]/" +
+                                                "bestvideo[width=$h][height<=$maxLong][ext=mp4]+bestaudio[ext=m4a]/" +
+                                                "bestvideo[height=$h]+bestaudio/" +
+                                                "bestvideo[width=$h][height<=$maxLong]+bestaudio/" +
+                                                "best[height=$h][ext=mp4]/best[height=$h]/" +
+                                                "bestvideo[height<=$h]+bestaudio/best"
+                                        }
+                                        else -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+                                    }
+                                    addOption("-f", fmt)
+                                }
                                 addOption("--merge-output-format", "mp4")
                             }
                         }
@@ -1081,12 +1391,13 @@ class KlipBridge(
                         }
 
                         val shouldRetry = (isNetworkOrTimeout(lastErr) && !forceIpv4) ||
-                            (isYoutubeUrl(currentTarget) && !ytAlt)
+                            (isYoutubeUrl(currentTarget) && !ytAlt) ||
+                            (fallbackSelector != null && lastErr.lowercase(Locale.US).contains("format") && !ytAlt)
                         if (!shouldRetry) break
                     }
                 }
 
-                // Final Instagram rescue: if yt-dlp failed on video mode (e.g., 360p/1080p/429), grab embed MP4 directly
+                // Final Instagram rescue: if yt-dlp failed on video mode, grab embed MP4 directly
                 if (!ydlSucceeded && mode == "video" && isInstagramUrl(rawUrl)) {
                     emitProgress(20.0, "Switching to direct Instagram stream...", "")
                     val fresh = runCatching { extractInstagramEmbed(rawUrl) }.getOrNull()
@@ -1116,10 +1427,9 @@ class KlipBridge(
                             val audioReq = buildBaseYtDlpRequest(fresh.streamUrl, forceIpv4 = true).apply {
                                 addOption("-o", "${jobDir.absolutePath}/output.%(ext)s")
                                 addOption("--user-agent", fresh.userAgent ?: IG_IPHONE_UA)
-                                addOption("-f", "bestaudio/best")
                                 addOption("-x")
                                 addOption("--audio-format", audioFormat)
-                                addOption("--audio-quality", "${bitrate}K")
+                                if (bitrate.toIntOrNull() != null) addOption("--audio-quality", "${bitrate}K")
                             }
                             YoutubeDL.getInstance().execute(audioReq, rescuePid) { p, _, _ ->
                                 emitProgress(p.toDouble().coerceIn(5.0, 99.0), "Extracting audio...", "")

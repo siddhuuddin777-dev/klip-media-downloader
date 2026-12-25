@@ -1,6 +1,6 @@
 /* In Service Worker — caches app shell, bypasses /api/* */
 
-const CACHE_NAME = "klip-shell-v5";
+const CACHE_NAME = "klip-shell-v6";
 const APP_SHELL = [
   "/",
   "/manifest.json",

@@ -396,3 +396,120 @@ def test_pk_to_shortcode_and_json_scanner() -> None:
     extracted = _extract_json_string_field(payload, "contextJSON")
     assert extracted is not None
     assert json.loads(json.loads(extracted))["video_url"] == "https://cdn.example.com/v.mp4"
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Quality Selector Tests
+# ---------------------------------------------------------------------------
+def test_build_format_summary_from_yt_dlp_dedups_sorts_and_binds_ids() -> None:
+    from app.extractor import _build_format_summary_from_yt_dlp
+
+    fake_info = {
+        "duration": 100.0,
+        "formats": [
+            # Storyboard & DRM must be skipped
+            {"format_id": "sb0", "ext": "mhtml", "protocol": "mhtml", "format_note": "storyboard"},
+            {"format_id": "drm1", "ext": "mp4", "vcodec": "avc1", "width": 1920, "height": 1080, "has_drm": True},
+            # Codecless sizeless HLS audio must be skipped
+            {"format_id": "233", "ext": "mp4", "vcodec": "none", "acodec": None, "abr": None, "tbr": None},
+            # Audio dedicated (with DRC duplicates)
+            {"format_id": "139-drc", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.5", "abr": 49.0, "format_note": "low, DRC"},
+            {"format_id": "139", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.5", "abr": 49.1, "filesize": 610_000},
+            {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 132.4, "filesize": 1_650_000},
+            {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.0, "filesize": 1_610_000},
+            # Video: portrait 720x1280, duplicate 1080p webm vs mp4/avc1, and 4K
+            {"format_id": "134", "ext": "mp4", "vcodec": "avc1.4d401e", "acodec": "none", "width": 640, "height": 360, "tbr": 400},
+            {"format_id": "247", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 720, "height": 1280, "tbr": 900},
+            {"format_id": "136", "ext": "mp4", "vcodec": "avc1.4d401f", "acodec": "none", "width": 720, "height": 1280, "tbr": 850},
+            {"format_id": "248", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 1920, "height": 1080, "tbr": 2500},
+            {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "tbr": 2200, "filesize": 27_000_000},
+            {"format_id": "313", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 3840, "height": 2160, "tbr": 9000},
+        ],
+    }
+
+    summary = _build_format_summary_from_yt_dlp(fake_info)
+    assert [v.label for v in summary.video_options] == ["360p", "720p", "1080p", "4K"]
+    assert "Best" not in [v.label for v in summary.video_options]
+    # MP4/H.264 wins over WebM/VP9 for 720p and 1080p
+    assert summary.video_options[1].id == "136"
+    assert summary.video_options[1].selector == "136+bestaudio[ext=m4a]/136+bestaudio/136"
+    assert summary.video_options[2].id == "137"
+    assert summary.video_options[3].id == "313"
+
+    # DRC duplicate excluded; sorted lowest -> highest by bitrate
+    assert [a.id for a in summary.audio_options] == ["139", "140", "251"]
+    assert [a.label for a in summary.audio_options] == ["49 kbps · M4A", "129 kbps · M4A", "132 kbps · Opus"]
+    assert summary.audio_options[-1].selector == "251"
+
+
+def test_parse_hls_master_and_single_stream_formats() -> None:
+    import io
+    from app.extractor import _build_format_summary_for_stream, _parse_hls_master
+
+    playlist = (
+        "#EXTM3U\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",URI="en.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=426x240,CODECS="avc1.4d4015,mp4a.40.2"\n'
+        "240p.m3u8\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"\n'
+        "720p.m3u8\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=2100000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"\n'
+        "720p_low.m3u8\n"
+    )
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return None
+
+    with (
+        patch("urllib.request.urlopen", return_value=_FakeResp(playlist.encode())),
+        patch("app.extractor.validate_public_url", side_effect=lambda u: u),
+    ):
+        hls, drm = _parse_hls_master("https://cdn.example.com/hls/master.m3u8")
+        assert drm is False
+        assert hls is not None
+        assert [v.label for v in hls.video_options] == ["240p", "720p"]
+        assert hls.video_options[1].stream_url == "https://cdn.example.com/hls/720p.m3u8"
+        assert hls.audio_options[0].stream_url == "https://cdn.example.com/hls/en.m3u8"
+
+    # Single direct MP4 with probed portrait dimensions -> single 720p chip + single audio chip
+    single, dur = _build_format_summary_for_stream(
+        "https://cdn.example.com/reel.mp4",
+        "mp4",
+        probe={"duration": 18.5, "width": 720, "height": 1280, "video_codec": "h264", "has_audio": True, "audio_codec": "aac", "audio_bitrate": 128},
+    )
+    assert dur == 18.5
+    assert [v.label for v in single.video_options] == ["720p"]
+    assert [a.label for a in single.audio_options] == ["128 kbps · M4A"]
+
+    # Video-only stream with no audio track -> zero audio chips
+    muted, _ = _build_format_summary_for_stream(
+        "https://cdn.example.com/muted.mp4",
+        "mp4",
+        probe={"duration": 5.0, "width": 640, "height": 480, "video_codec": "h264", "has_audio": False},
+    )
+    assert [v.label for v in muted.video_options] == ["480p"]
+    assert muted.audio_options == []
+
+
+def test_exact_selector_and_stream_url_ssrf_guard(client: TestClient) -> None:
+    from app.extractor import _format_selector_for_yt_dlp
+
+    assert _format_selector_for_yt_dlp("video", "720", format_selector="136+bestaudio/136") == "136+bestaudio/136"
+    assert _format_selector_for_yt_dlp("audio", "", format_id="140") == "140"
+    # Unsafe characters rejected cleanly
+    assert _format_selector_for_yt_dlp("audio", "", format_selector="140; rm -rf /") == "bestaudio/best"
+
+    resp = client.post(
+        "/api/download",
+        json={
+            "url": "https://example.com/video",
+            "mode": "video",
+            "stream_url": "http://127.0.0.1:8000/secret.mp4",
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == ErrorCode.INVALID_URL.value
+

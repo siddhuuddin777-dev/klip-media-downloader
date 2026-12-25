@@ -36,6 +36,13 @@ class JobRecord:
     audio_format: AudioFormat
     bitrate: AudioBitrate
     job_dir: Path
+    format_id: str | None = None
+    format_selector: str | None = None
+    fallback_selector: str | None = None
+    requested_format_label: str | None = None
+    stream_url: str | None = None
+    title_hint: str | None = None
+    is_muxed_audio: bool = False
     status: JobStatus = JobStatus.QUEUED
     progress: float = 0.0
     phase_label: str = "Queued..."
@@ -90,6 +97,14 @@ class JobManager:
         quality: VideoQuality,
         audio_format: AudioFormat,
         bitrate: AudioBitrate,
+        *,
+        format_id: str | None = None,
+        format_selector: str | None = None,
+        fallback_selector: str | None = None,
+        requested_format_label: str | None = None,
+        stream_url: str | None = None,
+        title_hint: str | None = None,
+        is_muxed_audio: bool = False,
     ) -> JobRecord:
         self.cleanup_expired()
         job_id = uuid.uuid4().hex[:16]
@@ -102,6 +117,13 @@ class JobManager:
             audio_format=audio_format,
             bitrate=bitrate,
             job_dir=job_dir,
+            format_id=format_id,
+            format_selector=format_selector,
+            fallback_selector=fallback_selector,
+            requested_format_label=requested_format_label,
+            stream_url=stream_url,
+            title_hint=title_hint,
+            is_muxed_audio=is_muxed_audio,
         )
         with self._lock:
             self._jobs[job_id] = record

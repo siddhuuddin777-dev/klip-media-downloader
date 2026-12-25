@@ -169,28 +169,10 @@
             </button>
           </div>
 
-          <div id="video-options" class="option-group">
-            <span class="option-label">Quality</span>
-            <div class="pill-grid cols-4">
-              <button class="pill-btn" type="button" data-quality="360">360p</button>
-              <button class="pill-btn active" type="button" data-quality="720">720p</button>
-              <button class="pill-btn" type="button" data-quality="1080">1080p</button>
-              <button class="pill-btn" type="button" data-quality="best">Best</button>
-            </div>
-          </div>
-
-          <div id="audio-options" class="option-group hidden">
-            <span class="option-label">Format</span>
-            <div class="pill-grid cols-2">
-              <button class="pill-btn active" type="button" data-audio-format="mp3">MP3</button>
-              <button class="pill-btn" type="button" data-audio-format="m4a">M4A</button>
-            </div>
-
-            <span class="option-label spacer-top">Bitrate</span>
-            <div class="pill-grid cols-2">
-              <button class="pill-btn" type="button" data-bitrate="128">128 kbps</button>
-              <button class="pill-btn active" type="button" data-bitrate="320">320 kbps</button>
-            </div>
+          <div id="quality-options" class="option-group">
+            <span id="quality-label" class="option-label">Quality</span>
+            <div id="quality-chips" class="pill-grid cols-3" role="radiogroup" aria-label="Available qualities"></div>
+            <p id="quality-meta" class="quality-meta hidden"></p>
           </div>
         </div>
 

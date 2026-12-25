@@ -68,7 +68,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="In",
     description="Lightweight mobile-first PWA for public, non-DRM video & audio URLs.",
-    version="1.2.3",
+    version="1.2.4",
     lifespan=lifespan,
 )
 
@@ -164,6 +164,13 @@ def _run_download_job(job_id: str) -> None:
             audio_format=job.audio_format,
             bitrate=job.bitrate,
             on_progress=_progress,
+            format_id=job.format_id,
+            format_selector=job.format_selector,
+            fallback_selector=job.fallback_selector,
+            requested_format_label=job.requested_format_label,
+            stream_url=job.stream_url,
+            title_hint=job.title_hint,
+            is_muxed_audio=job.is_muxed_audio,
         )
         job_manager.update(
             job_id,
@@ -246,12 +253,20 @@ async def info_get(url: str = Query(..., min_length=4, max_length=2048)) -> Medi
 async def start_download(payload: DownloadRequest) -> JobResponse:
     """Validate URL, queue background extraction/merge job, and return job snapshot."""
     validated_url = validate_public_url(payload.url)
+    validated_stream = validate_public_url(payload.stream_url) if payload.stream_url else None
     record = job_manager.create(
         url=validated_url,
         mode=payload.mode,
         quality=payload.quality,
         audio_format=payload.audio_format,
         bitrate=payload.bitrate,
+        format_id=payload.format_id,
+        format_selector=payload.format_selector,
+        fallback_selector=payload.fallback_selector,
+        requested_format_label=payload.format_label,
+        stream_url=validated_stream,
+        title_hint=payload.title,
+        is_muxed_audio=payload.is_muxed_audio,
     )
     asyncio.create_task(asyncio.to_thread(_run_download_job, record.job_id))
     return record.to_response()
@@ -261,12 +276,18 @@ async def start_download(payload: DownloadRequest) -> JobResponse:
 async def direct_download(
     url: str = Query(..., min_length=4, max_length=2048),
     mode: MediaMode = Query("video"),
-    quality: VideoQuality = Query("720"),
-    audio_format: AudioFormat = Query("mp3"),
-    bitrate: AudioBitrate = Query("320"),
+    quality: VideoQuality = Query(""),
+    audio_format: AudioFormat = Query(""),
+    bitrate: AudioBitrate = Query(""),
+    format_id: str | None = Query(None, max_length=128),
+    format_selector: str | None = Query(None, max_length=256),
+    fallback_selector: str | None = Query(None, max_length=256),
+    format_label: str | None = Query(None, max_length=80),
+    stream_url: str | None = Query(None, max_length=4096),
 ) -> FileResponse:
     """Direct streaming/download endpoint with automatic temp cleanup after transfer."""
     validated_url = validate_public_url(url)
+    validated_stream = validate_public_url(stream_url) if stream_url else None
     tmp_dir = Path(tempfile.mkdtemp(prefix="klip_direct_", dir=str(settings.temp_dir)))
 
     def _noop(*_args) -> None:
@@ -283,6 +304,11 @@ async def direct_download(
                 audio_format,
                 bitrate,
                 _noop,
+                format_id=format_id,
+                format_selector=format_selector,
+                fallback_selector=fallback_selector,
+                requested_format_label=format_label,
+                stream_url=validated_stream,
             ),
             timeout=settings.download_timeout_seconds,
         )

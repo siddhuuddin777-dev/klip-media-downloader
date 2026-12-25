@@ -63,12 +63,49 @@ class InfoRequest(BaseModel):
         return v.strip()
 
 
-class FormatSummary(BaseModel):
-    """Available quality presets detected for a media item."""
+class VideoOption(BaseModel):
+    """A single real video quality option parsed from yt-dlp or HLS metadata."""
 
-    video_qualities: list[str] = Field(default_factory=lambda: ["360", "720", "1080", "best"])
-    audio_formats: list[str] = Field(default_factory=lambda: ["mp3", "m4a"])
-    audio_bitrates: list[str] = Field(default_factory=lambda: ["128", "320"])
+    id: str
+    label: str
+    height: int | None = None
+    width: int | None = None
+    actual_height: int | None = None
+    fps: int | None = None
+    ext: str = "mp4"
+    codec: str | None = None
+    has_audio: bool = False
+    selector: str | None = None
+    fallback_selector: str | None = None
+    stream_url: str | None = None
+    filesize: int | None = None
+    detail: str | None = None
+
+
+class AudioOption(BaseModel):
+    """A single real audio quality/format option parsed from yt-dlp or HLS metadata."""
+
+    id: str
+    label: str
+    bitrate: int | None = None
+    ext: str = "m4a"
+    codec: str = "M4A"
+    selector: str | None = None
+    fallback_selector: str | None = None
+    stream_url: str | None = None
+    filesize: int | None = None
+    is_muxed: bool = False
+    detail: str | None = None
+
+
+class FormatSummary(BaseModel):
+    """Available real stream options detected for a media item."""
+
+    video_options: list[VideoOption] = Field(default_factory=list)
+    audio_options: list[AudioOption] = Field(default_factory=list)
+    video_qualities: list[str] = Field(default_factory=list)
+    audio_formats: list[str] = Field(default_factory=list)
+    audio_bitrates: list[str] = Field(default_factory=list)
 
 
 class MediaInfoResponse(BaseModel):
@@ -89,9 +126,9 @@ class MediaInfoResponse(BaseModel):
 
 
 MediaMode = Literal["video", "audio"]
-VideoQuality = Literal["360", "720", "1080", "best"]
-AudioFormat = Literal["mp3", "m4a"]
-AudioBitrate = Literal["128", "320"]
+VideoQuality = str
+AudioFormat = str
+AudioBitrate = str
 
 
 class DownloadRequest(BaseModel):
@@ -99,14 +136,29 @@ class DownloadRequest(BaseModel):
 
     url: str = Field(..., min_length=4, max_length=2048)
     mode: MediaMode = "video"
-    quality: VideoQuality = "720"
-    audio_format: AudioFormat = "mp3"
-    bitrate: AudioBitrate = "320"
+    quality: VideoQuality = ""
+    audio_format: AudioFormat = ""
+    bitrate: AudioBitrate = ""
+    format_id: str | None = Field(default=None, max_length=128)
+    format_selector: str | None = Field(default=None, max_length=256)
+    fallback_selector: str | None = Field(default=None, max_length=256)
+    format_label: str | None = Field(default=None, max_length=80)
+    stream_url: str | None = Field(default=None, max_length=4096)
+    title: str | None = Field(default=None, max_length=200)
+    is_muxed_audio: bool = False
 
     @field_validator("url")
     @classmethod
     def strip_url(cls, v: str) -> str:
         return v.strip()
+
+    @field_validator("stream_url")
+    @classmethod
+    def strip_stream_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        return s or None
 
 
 class JobStatus(str, Enum):

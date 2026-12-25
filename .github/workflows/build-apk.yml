@@ -58,11 +58,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'In v1.2.3 (Latest Build)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'In v1.2.4 (Latest Build)' }}
           body: |
-            Standalone Android APK for **In v1.2.3** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
-            - Renamed the app to **In** and restored the compact single-row mobile header.
-            - Includes the v1.2.1 Android 15+ status bar overlap fix (`FrameLayout` insets wrapper + `enableEdgeToEdge`) and all v1.2.0 extraction/reliability fixes.
+            Standalone Android APK for **In v1.2.4** with bundled `yt-dlp` (auto-updating), Python, QuickJS, and `FFmpeg 7.1.1`.
+            - **Dynamic Quality Selector:** Removed hardcoded `360p` / `720p` / `1080p` / `Best` / `MP3` / `M4A` / `128` / `320` chips. Chips now reflect only the actual available video resolutions and audio bitrates/formats parsed from `yt-dlp` or HLS `.m3u8` metadata (sorted lowest → highest, highest auto-selected, bound directly to exact `format_id` or variant URL).
+            - Includes subtle loading shimmer chips during fetch, single-chip display for single-stream links, and exact stream metadata summary.
+            - Includes all previous fixes (`FrameLayout` edge-to-edge status bar fix, fast `<1s` Instagram Reels path, `FileProvider` for Android 7–9, leak/SSRF hardening).
             - Tap **Klip.apk** below to install or upgrade directly on your Android phone (`arm64-v8a`, Android 7.0+).
           files: dist/Klip.apk
           prerelease: false

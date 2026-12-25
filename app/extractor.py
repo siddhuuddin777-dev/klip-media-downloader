@@ -24,13 +24,17 @@ from app.config import settings
 from app.models import (
     AudioBitrate,
     AudioFormat,
+    AudioOption,
     ErrorCode,
+    FormatSummary,
     MediaError,
     MediaInfoResponse,
     MediaMode,
+    VideoOption,
     VideoQuality,
 )
 from app.security import (
+    format_bytes,
     format_duration,
     resolve_public_redirects,
     sanitize_filename,
@@ -348,17 +352,272 @@ def _check_info_drm(info: dict[str, Any]) -> bool:
     return False
 
 
-def _probe_duration_ffprobe(url: str, headers: dict[str, str] | None = None) -> tuple[float | None, int | None]:
-    """Quickly probe media duration (seconds) and max video height using ffprobe."""
+_SAFE_SELECTOR_RE = re.compile(r"^[A-Za-z0-9_.\-+/:=\[\]<> ,()]{1,256}$")
+_SKIP_EXTS = {"mhtml", "jpg", "jpeg", "png", "webp", "gif", "vtt", "srt", "ass", "ttml"}
+_HLS_RES_RE = re.compile(r"RESOLUTION=(\d+)x(\d+)", re.IGNORECASE)
+_HLS_BW_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH=(\d+)", re.IGNORECASE)
+_HLS_AVG_BW_RE = re.compile(r"AVERAGE-BANDWIDTH=(\d+)", re.IGNORECASE)
+_HLS_CODECS_RE = re.compile(r'CODECS="([^"]+)"', re.IGNORECASE)
+_HLS_URI_RE = re.compile(r'URI="([^"]+)"', re.IGNORECASE)
+_HLS_NAME_RE = re.compile(r'NAME="([^"]+)"', re.IGNORECASE)
+
+
+def _sanitize_selector(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    return s if _SAFE_SELECTOR_RE.fullmatch(s) else None
+
+
+def _resolution_tier(width: int | None, height: int | None) -> int | None:
+    """Canonical resolution label height for both landscape (1920x1080->1080) and portrait (720x1280->720)."""
+    w = width if isinstance(width, (int, float)) and width > 0 else None
+    h = height if isinstance(height, (int, float)) and height > 0 else None
+    if w and h:
+        return int(min(w, h))
+    if h:
+        return int(h)
+    if w:
+        return int(w)
+    return None
+
+
+def _resolution_label(tier: int | None, fallback_ext: str = "MP4") -> str:
+    if not tier or tier <= 0:
+        return fallback_ext.upper()
+    if tier >= 4320:
+        return "8K"
+    if tier == 2160:
+        return "4K"
+    return f"{tier}p"
+
+
+def _friendly_video_codec(vcodec: str | None) -> str | None:
+    if not vcodec or vcodec.lower() == "none":
+        return None
+    vc = vcodec.lower()
+    if vc.startswith(("avc1", "avc3", "h264")):
+        return "H.264"
+    if vc.startswith(("hev1", "hvc1", "hevc", "h265")):
+        return "HEVC"
+    if vc.startswith(("vp09", "vp9")):
+        return "VP9"
+    if vc.startswith("vp8"):
+        return "VP8"
+    if vc.startswith(("av01", "av1")):
+        return "AV1"
+    return vcodec.split(".")[0].upper()[:8]
+
+
+def _friendly_audio_format(ext: str | None, acodec: str | None) -> tuple[str, str]:
+    e = (ext or "").lower().strip()
+    ac = (acodec or "").lower().strip()
+    if ac.startswith("opus"):
+        return "opus", "Opus"
+    if ac.startswith(("mp4a", "aac")) or e in {"m4a", "aac"}:
+        return "m4a", "M4A"
+    if ac.startswith(("mp3", "mp4a.40.34")) or e == "mp3":
+        return "mp3", "MP3"
+    if ac.startswith("flac") or e == "flac":
+        return "flac", "FLAC"
+    if ac.startswith("vorbis") or e == "ogg":
+        return "ogg", "OGG"
+    if e == "wav" or ac.startswith("pcm"):
+        return "wav", "WAV"
+    if e == "webm":
+        return ("opus", "Opus") if "opus" in ac else ("webm", "WebM")
+    if e in {"mp4", "mkv", "mov", "ts"}:
+        return "m4a", "M4A"
+    clean_ext = e or "m4a"
+    return clean_ext, clean_ext.upper()
+
+
+def _estimate_size(fmt: dict[str, Any], duration: float | None) -> int | None:
+    raw = fmt.get("filesize") or fmt.get("filesize_approx")
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw)
+    tbr = fmt.get("tbr") or fmt.get("abr")
+    if isinstance(tbr, (int, float)) and tbr > 0 and duration and duration > 0:
+        return int(tbr * 1000.0 / 8.0 * duration)
+    return None
+
+
+def _build_format_summary_from_yt_dlp(info: dict[str, Any]) -> FormatSummary:
+    """Parse real unique video resolutions and audio formats/bitrates from yt-dlp metadata."""
+    duration = info.get("duration")
+    dur_val = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
+    raw_formats = info.get("formats") or []
+    if not raw_formats:
+        raw_formats = [info]
+
+    # Collect non-DRC IDs so we can skip duplicate "-drc" audio variants when clean originals exist
+    all_ids = {str(f.get("format_id") or "") for f in raw_formats if isinstance(f, dict)}
+
+    video_by_tier: dict[int, tuple[tuple[int, int, int, int, float, int], VideoOption]] = {}
+    dimensionless_video: tuple[tuple[int, int, int, float, int], VideoOption] | None = None
+    audio_dedicated: dict[tuple[str, int], tuple[tuple[int, int, int, float], AudioOption]] = {}
+    audio_muxed: dict[tuple[str, int], tuple[tuple[int, int, int, float], AudioOption]] = {}
+
+    for f in raw_formats:
+        if not isinstance(f, dict):
+            continue
+        if f.get("has_drm") is True:
+            continue
+        ext = str(f.get("ext") or "").lower().strip()
+        protocol = str(f.get("protocol") or "").lower()
+        note = str(f.get("format_note") or "").lower()
+        if ext in _SKIP_EXTS or protocol == "mhtml" or "storyboard" in note:
+            continue
+
+        fid = str(f.get("format_id") or "").strip()
+        vcodec = f.get("vcodec")
+        acodec = f.get("acodec")
+        vcodec_str = str(vcodec).lower() if vcodec is not None else ""
+        acodec_str = str(acodec).lower() if acodec is not None else ""
+        has_video = (vcodec is not None and vcodec_str != "none") or (
+            vcodec is None and bool(f.get("height") or f.get("width")) and ext not in {"m4a", "mp3", "opus", "ogg", "flac", "wav", "aac"}
+        )
+        has_audio = acodec is not None and acodec_str != "none"
+        width = int(f["width"]) if isinstance(f.get("width"), (int, float)) and f["width"] > 0 else None
+        height = int(f["height"]) if isinstance(f.get("height"), (int, float)) and f["height"] > 0 else None
+        fps_raw = f.get("fps")
+        fps = int(round(fps_raw)) if isinstance(fps_raw, (int, float)) and fps_raw > 0 else None
+        tbr = float(f["tbr"]) if isinstance(f.get("tbr"), (int, float)) and f["tbr"] > 0 else 0.0
+        abr_raw = f.get("abr")
+        abr = float(abr_raw) if isinstance(abr_raw, (int, float)) and abr_raw > 0 else (tbr if not has_video and tbr > 0 else 0.0)
+        size_est = _estimate_size(f, dur_val)
+        is_hls = "m3u8" in protocol
+        has_real_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
+
+        # Video candidate
+        if has_video:
+            tier = _resolution_tier(width, height)
+            v_codec_label = _friendly_video_codec(vcodec_str)
+            is_mp4 = 1 if ext == "mp4" else 0
+            is_h264 = 1 if v_codec_label == "H.264" else 0
+            not_sizeless_hls = 0 if (is_hls and not has_real_size) else 1
+            rank = (is_mp4, is_h264, not_sizeless_hls, fps or 0, tbr, size_est or 0)
+
+            selector = (
+                fid
+                if (fid and has_audio)
+                else (f"{fid}+bestaudio[ext=m4a]/{fid}+bestaudio/{fid}" if fid else None)
+            )
+            fallback_sel = None
+            if tier:
+                fallback_sel = (
+                    f"bestvideo[height={tier}]+bestaudio/"
+                    f"bestvideo[width={tier}][height>={tier}]+bestaudio/"
+                    f"best[height={tier}]/best[width={tier}][height>={tier}]"
+                )
+
+            details: list[str] = []
+            if width and height:
+                details.append(f"{width}×{height}")
+            details.append("MP4" if ext == "mp4" else (ext.upper() or "MP4"))
+            if v_codec_label:
+                details.append(v_codec_label)
+            if fps and fps >= 50:
+                details.append(f"{fps}fps")
+            if size_est:
+                details.append(f"~{format_bytes(size_est)}")
+
+            opt = VideoOption(
+                id=fid or f"v-{tier or 'src'}",
+                label=_resolution_label(tier, ext or "mp4"),
+                height=tier,
+                width=width,
+                actual_height=height,
+                fps=fps,
+                ext="mp4",
+                codec=v_codec_label,
+                has_audio=has_audio,
+                selector=selector,
+                fallback_selector=fallback_sel,
+                filesize=size_est,
+                detail=" · ".join(details),
+            )
+            if tier:
+                existing = video_by_tier.get(tier)
+                if not existing or rank > existing[0]:
+                    video_by_tier[tier] = (rank, opt)
+            else:
+                d_rank = (is_mp4, is_h264, not_sizeless_hls, tbr, size_est or 0)
+                if not dimensionless_video or d_rank > dimensionless_video[0]:
+                    dimensionless_video = (d_rank, opt)
+
+        # Audio candidate
+        is_audio_only = not has_video and not (acodec is None and abr <= 0 and ext == "mp4")
+        if is_audio_only or (has_video and has_audio):
+            if is_audio_only and fid.endswith("-drc") and fid[:-4] in all_ids:
+                continue
+            is_drc = 1 if (fid.endswith("-drc") or "drc" in note) else 0
+            target_ext, codec_label = _friendly_audio_format(ext, acodec_str)
+            bitrate_kbps = int(round(abr)) if abr > 0 else None
+            # For muxed streams with only tbr (video+audio combined), never misreport total bitrate as audio bitrate
+            if not is_audio_only and not (isinstance(abr_raw, (int, float)) and abr_raw > 0):
+                bitrate_kbps = None
+            key = (target_ext, bitrate_kbps or 0)
+            a_rank = (1 - is_drc, has_real_size, 0 if (is_hls and not has_real_size) else 1, abr)
+
+            details = [codec_label]
+            if bitrate_kbps:
+                details.append(f"{bitrate_kbps} kbps")
+            if size_est and is_audio_only:
+                details.append(f"~{format_bytes(size_est)}")
+            elif not is_audio_only:
+                details.append("From video")
+
+            a_opt = AudioOption(
+                id=fid or f"a-{target_ext}-{bitrate_kbps or 0}",
+                label=f"{bitrate_kbps} kbps · {codec_label}" if bitrate_kbps else codec_label,
+                bitrate=bitrate_kbps,
+                ext=target_ext,
+                codec=codec_label,
+                selector=fid or None,
+                fallback_selector=f"bestaudio[ext={target_ext}]/bestaudio",
+                filesize=size_est if is_audio_only else None,
+                is_muxed=not is_audio_only,
+                detail=" · ".join(details),
+            )
+            bucket = audio_dedicated if is_audio_only else audio_muxed
+            prev = bucket.get(key)
+            if not prev or a_rank > prev[0]:
+                bucket[key] = (a_rank, a_opt)
+
+    video_options = [item[1] for _, item in sorted(video_by_tier.items(), key=lambda kv: kv[0])]
+    if not video_options and dimensionless_video:
+        video_options = [dimensionless_video[1]]
+
+    chosen_audio = audio_dedicated if audio_dedicated else audio_muxed
+    audio_options = [
+        item[1]
+        for _, item in sorted(
+            chosen_audio.items(),
+            key=lambda kv: (kv[1][1].bitrate or 0, kv[1][1].codec, kv[1][1].id),
+        )
+    ]
+
+    return FormatSummary(
+        video_options=video_options,
+        audio_options=audio_options,
+        video_qualities=[str(v.height) if v.height else v.label for v in video_options],
+        audio_formats=list(dict.fromkeys(a.ext for a in audio_options)),
+        audio_bitrates=list(dict.fromkeys(str(a.bitrate) for a in audio_options if a.bitrate)),
+    )
+
+
+def _probe_media_ffprobe(url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    """Quickly probe duration, video dimensions, codecs, and audio bitrate using ffprobe."""
     if not settings.ffprobe_path:
-        return None, None
+        return {}
 
     cmd = [
         settings.ffprobe_path,
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,height",
+        "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,bit_rate,r_frame_rate",
         "-of",
         "json",
     ]
@@ -374,21 +633,274 @@ def _probe_duration_ffprobe(url: str, headers: dict[str, str] | None = None) -> 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=False)
         if proc.returncode != 0 or not proc.stdout.strip():
-            return None, None
+            return {}
         import json
 
         data = json.loads(proc.stdout)
-        dur_raw = (data.get("format") or {}).get("duration")
-        duration = float(dur_raw) if dur_raw is not None else None
-        max_h: int | None = None
+        fmt = data.get("format") or {}
+        dur_raw = fmt.get("duration")
+        size_raw = fmt.get("size")
+        out: dict[str, Any] = {
+            "duration": float(dur_raw) if dur_raw is not None else None,
+            "filesize": int(size_raw) if str(size_raw or "").isdigit() else None,
+            "width": None,
+            "height": None,
+            "video_codec": None,
+            "fps": None,
+            "has_audio": False,
+            "audio_codec": None,
+            "audio_bitrate": None,
+        }
         for stream in data.get("streams") or []:
-            if stream.get("codec_type") == "video" and stream.get("height"):
-                h = int(stream["height"])
-                if max_h is None or h > max_h:
-                    max_h = h
-        return duration, max_h
+            ctype = stream.get("codec_type")
+            if ctype == "video" and not out["video_codec"]:
+                out["video_codec"] = stream.get("codec_name")
+                w = stream.get("width")
+                h = stream.get("height")
+                out["width"] = int(w) if isinstance(w, int) and w > 0 else None
+                out["height"] = int(h) if isinstance(h, int) and h > 0 else None
+                fps_s = str(stream.get("r_frame_rate") or "")
+                if "/" in fps_s:
+                    num, den = fps_s.split("/", 1)
+                    try:
+                        if float(den) > 0:
+                            out["fps"] = int(round(float(num) / float(den)))
+                    except ValueError:
+                        pass
+            elif ctype == "audio" and not out["has_audio"]:
+                out["has_audio"] = True
+                out["audio_codec"] = stream.get("codec_name")
+                br = stream.get("bit_rate")
+                if br and str(br).isdigit() and int(br) > 0:
+                    out["audio_bitrate"] = int(round(int(br) / 1000.0))
+        return out
     except Exception:
-        return None, None
+        return {}
+
+
+def _probe_duration_ffprobe(url: str, headers: dict[str, str] | None = None) -> tuple[float | None, int | None]:
+    """Compatibility wrapper returning (duration, max_height)."""
+    meta = _probe_media_ffprobe(url, headers)
+    return meta.get("duration"), meta.get("height")
+
+
+def _parse_hls_master(url: str, headers: dict[str, str] | None = None) -> tuple[FormatSummary | None, bool]:
+    """Fetch and parse an HLS master playlist into real variant VideoOptions and AudioOptions."""
+    import urllib.request as _urllib_req
+
+    req_headers = {"Accept": "*/*"}
+    if headers:
+        req_headers.update(headers)
+    req = _urllib_req.Request(url, headers=req_headers)
+    try:
+        with _urllib_req.urlopen(req, timeout=10) as resp:
+            text = resp.read(262_144).decode("utf-8", errors="ignore")
+    except Exception:
+        return None, False
+
+    lower = text.lower()
+    if any(h in lower for h in _DRM_HLS_HINTS):
+        return None, True
+    if "#ext-x-stream-inf" not in lower:
+        return None, False
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    variants_by_tier: dict[int, tuple[int, VideoOption]] = {}
+    audio_options_map: dict[tuple[str, int], AudioOption] = {}
+    lowest_variant: tuple[int, str] | None = None
+
+    for i, line in enumerate(lines):
+        if line.upper().startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line.upper():
+            uri_m = _HLS_URI_RE.search(line)
+            if not uri_m:
+                continue
+            try:
+                audio_uri = validate_public_url(urllib.parse.urljoin(url, uri_m.group(1)))
+            except MediaError:
+                continue
+            name_m = _HLS_NAME_RE.search(line)
+            name = name_m.group(1).strip() if name_m else "Audio"
+            opt_id = f"hls-a-{len(audio_options_map) + 1}"
+            key = ("m4a", len(audio_options_map))
+            audio_options_map[key] = AudioOption(
+                id=opt_id,
+                label=f"{name} · M4A" if name.lower() not in {"audio", "default"} else "M4A",
+                ext="m4a",
+                codec="M4A",
+                stream_url=audio_uri,
+                is_muxed=False,
+                detail="HLS audio track",
+            )
+            continue
+
+        if not line.upper().startswith("#EXT-X-STREAM-INF:"):
+            continue
+        if i + 1 >= len(lines):
+            continue
+        next_line = lines[i + 1]
+        if next_line.startswith("#"):
+            continue
+        try:
+            variant_url = validate_public_url(urllib.parse.urljoin(url, next_line))
+        except MediaError:
+            continue
+
+        res_m = _HLS_RES_RE.search(line)
+        width = int(res_m.group(1)) if res_m else None
+        height = int(res_m.group(2)) if res_m else None
+        tier = _resolution_tier(width, height)
+        bw_m = _HLS_AVG_BW_RE.search(line) or _HLS_BW_RE.search(line)
+        bw = int(bw_m.group(1)) if bw_m else 0
+        if lowest_variant is None or (bw > 0 and bw < lowest_variant[0]):
+            lowest_variant = (bw, variant_url)
+
+        codec_m = _HLS_CODECS_RE.search(line)
+        v_codec = _friendly_video_codec(codec_m.group(1).split(",")[0]) if codec_m else None
+        if tier is None:
+            continue
+        detail_parts = []
+        if width and height:
+            detail_parts.append(f"{width}×{height}")
+        detail_parts.append("HLS · MP4")
+        if v_codec:
+            detail_parts.append(v_codec)
+        if bw > 0:
+            detail_parts.append(f"{round(bw / 1000)} kbps")
+
+        v_opt = VideoOption(
+            id=f"hls-{tier}",
+            label=_resolution_label(tier, "mp4"),
+            height=tier,
+            width=width,
+            actual_height=height,
+            ext="mp4",
+            codec=v_codec,
+            has_audio=True,
+            stream_url=variant_url,
+            detail=" · ".join(detail_parts),
+        )
+        prev = variants_by_tier.get(tier)
+        if not prev or bw > prev[0]:
+            variants_by_tier[tier] = (bw, v_opt)
+
+    if not variants_by_tier:
+        return None, False
+
+    video_options = [item[1] for _, item in sorted(variants_by_tier.items(), key=lambda kv: kv[0])]
+    audio_options = list(audio_options_map.values())
+    if not audio_options and lowest_variant:
+        audio_options.append(
+            AudioOption(
+                id="hls-audio-m4a",
+                label="M4A",
+                ext="m4a",
+                codec="M4A",
+                stream_url=lowest_variant[1],
+                is_muxed=True,
+                detail="M4A · Audio from HLS stream",
+            )
+        )
+
+    return (
+        FormatSummary(
+            video_options=video_options,
+            audio_options=audio_options,
+            video_qualities=[str(v.height) for v in video_options if v.height],
+            audio_formats=list(dict.fromkeys(a.ext for a in audio_options)),
+            audio_bitrates=list(dict.fromkeys(str(a.bitrate) for a in audio_options if a.bitrate)),
+        ),
+        False,
+    )
+
+
+def _build_format_summary_for_stream(
+    stream_url: str,
+    stream_type: str,
+    headers: dict[str, str] | None = None,
+    probe: dict[str, Any] | None = None,
+) -> tuple[FormatSummary, float | None]:
+    """Build exact FormatSummary for a direct MP4, HLS playlist, or Instagram embed stream."""
+    if stream_type == "hls":
+        parsed, has_drm = _parse_hls_master(stream_url, headers)
+        if has_drm:
+            raise MediaError(
+                ErrorCode.DRM_PROTECTED,
+                "This stream uses DRM protection and cannot be downloaded.",
+                status_code=422,
+            )
+        if parsed and parsed.video_options:
+            dur = probe.get("duration") if probe else None
+            return parsed, dur
+
+    meta = probe if probe is not None else _probe_media_ffprobe(stream_url, headers)
+    width = meta.get("width")
+    height = meta.get("height")
+    tier = _resolution_tier(width, height)
+    v_codec = _friendly_video_codec(meta.get("video_codec"))
+    fps = meta.get("fps")
+    size_bytes = meta.get("filesize")
+
+    v_details = []
+    if width and height:
+        v_details.append(f"{width}×{height}")
+    v_details.append("MP4")
+    if v_codec:
+        v_details.append(v_codec)
+    if fps and fps >= 50:
+        v_details.append(f"{fps}fps")
+    if size_bytes:
+        v_details.append(f"~{format_bytes(size_bytes)}")
+
+    video_options = [
+        VideoOption(
+            id=f"direct-{tier}" if tier else "direct-mp4",
+            label=_resolution_label(tier, "mp4"),
+            height=tier,
+            width=width,
+            actual_height=height,
+            fps=fps,
+            ext="mp4",
+            codec=v_codec,
+            has_audio=bool(meta.get("has_audio", True)),
+            stream_url=stream_url,
+            filesize=size_bytes,
+            detail=" · ".join(v_details),
+        )
+    ]
+
+    audio_options: list[AudioOption] = []
+    # Include audio chip unless ffprobe explicitly inspected streams and confirmed no audio track
+    has_audio = meta.get("has_audio") if meta.get("video_codec") else True
+    if has_audio:
+        a_ext, a_codec = _friendly_audio_format("m4a", meta.get("audio_codec"))
+        a_br = meta.get("audio_bitrate")
+        a_details = [a_codec]
+        if a_br:
+            a_details.append(f"{a_br} kbps")
+        a_details.append("From video")
+        audio_options.append(
+            AudioOption(
+                id=f"direct-a-{a_ext}-{a_br or 0}",
+                label=f"{a_br} kbps · {a_codec}" if a_br else a_codec,
+                bitrate=a_br,
+                ext=a_ext,
+                codec=a_codec,
+                stream_url=stream_url,
+                is_muxed=True,
+                detail=" · ".join(a_details),
+            )
+        )
+
+    return (
+        FormatSummary(
+            video_options=video_options,
+            audio_options=audio_options,
+            video_qualities=[str(tier)] if tier else ["mp4"],
+            audio_formats=list(dict.fromkeys(a.ext for a in audio_options)),
+            audio_bitrates=list(dict.fromkeys(str(a.bitrate) for a in audio_options if a.bitrate)),
+        ),
+        meta.get("duration"),
+    )
 
 
 def _extract_with_yt_dlp(url: str) -> MediaInfoResponse:
@@ -437,6 +949,7 @@ def _extract_with_yt_dlp(url: str) -> MediaInfoResponse:
 
     platform = _friendly_platform(info.get("extractor_key") or info.get("extractor"), url)
     stream_type = _detect_stream_type_from_info(info)
+    formats_summary = _build_format_summary_from_yt_dlp(info)
 
     return MediaInfoResponse(
         url=url,
@@ -449,6 +962,7 @@ def _extract_with_yt_dlp(url: str) -> MediaInfoResponse:
         stream_type=stream_type,
         uploader=(info.get("uploader") or info.get("channel") or None),
         is_live=bool(info.get("is_live")),
+        formats=formats_summary,
     )
 
 
@@ -916,16 +1430,23 @@ def fetch_media_info(url: str) -> MediaInfoResponse:
     if _is_instagram_url(resolved_url) and _extract_instagram_shortcode(resolved_url):
         ig_stream = _extract_instagram_embed(resolved_url)
         if ig_stream:
+            ig_formats, probed_dur = _build_format_summary_for_stream(
+                ig_stream.url,
+                "mp4",
+                ig_stream.headers,
+            )
+            dur = ig_stream.duration or probed_dur
             return MediaInfoResponse(
                 url=resolved_url,
                 title=ig_stream.title,
                 thumbnail=ig_stream.thumbnail,
-                duration=ig_stream.duration,
-                duration_text=format_duration(ig_stream.duration),
+                duration=dur,
+                duration_text=format_duration(dur),
                 platform="Instagram",
                 extractor="yt-dlp",
                 stream_type="mp4",
                 stream_url=ig_stream.url,
+                formats=ig_formats,
             )
 
     yt_err: MediaError | None = None
@@ -951,41 +1472,78 @@ def fetch_media_info(url: str) -> MediaInfoResponse:
         if yt_err and yt_err.code != ErrorCode.UNSUPPORTED_URL:
             raise yt_err
         raise
+    sniffed_formats, probed_dur = _build_format_summary_for_stream(
+        sniffed.url,
+        sniffed.stream_type,
+        sniffed.headers,
+    )
+    dur = sniffed.duration or probed_dur
     return MediaInfoResponse(
         url=resolved_url,
         title=sniffed.title,
         thumbnail=sniffed.thumbnail,
-        duration=sniffed.duration,
-        duration_text=format_duration(sniffed.duration),
+        duration=dur,
+        duration_text=format_duration(dur),
         platform=sniffed.platform,
         extractor="playwright",
         stream_type=sniffed.stream_type,
         stream_url=sniffed.url,
+        formats=sniffed_formats,
     )
 
 
-def _format_selector_for_yt_dlp(mode: MediaMode, quality: VideoQuality) -> str:
+def _format_selector_for_yt_dlp(
+    mode: MediaMode,
+    quality: VideoQuality,
+    *,
+    format_id: str | None = None,
+    format_selector: str | None = None,
+) -> str:
+    safe_sel = _sanitize_selector(format_selector)
+    if safe_sel:
+        return safe_sel
+    safe_fid = _sanitize_selector(format_id)
+    if safe_fid:
+        return safe_fid if mode == "audio" else f"{safe_fid}+bestaudio[ext=m4a]/{safe_fid}+bestaudio/{safe_fid}"
     if mode == "audio":
         return "bestaudio/best"
-    if quality == "best":
-        return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
-    h = int(quality)
-    max_long = int(round(h * 16 / 9)) + 16
-    return (
-        f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[width<={h}][height<={max_long}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<={h}]+bestaudio/"
-        f"bestvideo[width<={h}][height<={max_long}]+bestaudio/"
-        f"best[height<={h}][ext=mp4]/best[height<={h}]/"
-        f"best[width<={h}][height<={max_long}]/"
-        f"bestvideo+bestaudio/best"
-    )
+    if quality and quality.isdigit():
+        h = int(quality)
+        max_long = int(round(h * 16 / 9)) + 16
+        return (
+            f"bestvideo[height={h}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[width={h}][height<={max_long}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height={h}]+bestaudio/"
+            f"bestvideo[width={h}][height<={max_long}]+bestaudio/"
+            f"best[height={h}][ext=mp4]/best[height={h}]/"
+            f"best[width={h}][height<={max_long}]/"
+            f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+        )
+    return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
 
 
-def _format_label(mode: MediaMode, quality: VideoQuality, audio_format: AudioFormat, bitrate: AudioBitrate) -> str:
+def _format_label(
+    mode: MediaMode,
+    quality: VideoQuality,
+    audio_format: AudioFormat,
+    bitrate: AudioBitrate,
+    *,
+    requested_label: str | None = None,
+) -> str:
+    if requested_label and requested_label.strip():
+        clean = requested_label.strip()[:48]
+        return clean if ("MP4" in clean.upper() or mode == "audio") else f"MP4 · {clean}"
     if mode == "audio":
-        return f"{audio_format.upper()} · {bitrate}k"
-    return "MP4 · Best" if quality == "best" else f"MP4 · {quality}p"
+        fmt = (audio_format or "M4A").upper()
+        return f"{bitrate} kbps · {fmt}" if bitrate and bitrate.isdigit() else fmt
+    if quality and quality.isdigit():
+        h = int(quality)
+        if h >= 4320:
+            return "MP4 · 8K"
+        if h == 2160:
+            return "MP4 · 4K"
+        return f"MP4 · {h}p"
+    return "MP4"
 
 
 def _download_with_yt_dlp(
@@ -996,6 +1554,12 @@ def _download_with_yt_dlp(
     audio_format: AudioFormat,
     bitrate: AudioBitrate,
     on_progress: ProgressCallback,
+    *,
+    format_id: str | None = None,
+    format_selector: str | None = None,
+    fallback_selector: str | None = None,
+    requested_format_label: str | None = None,
+    is_muxed_audio: bool = False,
 ) -> DownloadArtifact:
     """Download and merge/extract via yt-dlp + FFmpeg."""
     if not settings.ffmpeg_path:
@@ -1006,7 +1570,10 @@ def _download_with_yt_dlp(
         )
 
     out_tmpl = str(job_dir / "source.%(ext)s")
-    target_ext = audio_format if mode == "audio" else "mp4"
+    clean_audio_ext = (audio_format or "m4a").lower().strip().lstrip(".")
+    if clean_audio_ext not in {"m4a", "mp3", "opus", "ogg", "flac", "wav", "aac", "webm"}:
+        clean_audio_ext = "m4a"
+    target_ext = clean_audio_ext if mode == "audio" else "mp4"
     extracted_title = "Untitled Media"
 
     def _hook(d: dict[str, Any]) -> None:
@@ -1021,34 +1588,58 @@ def _download_with_yt_dlp(
         elif status == "finished":
             on_progress(88.0, "Merging with FFmpeg...", None, None)
 
-    opts = _build_ydl_base_opts()
-    opts.update(
-        {
-            "format": _format_selector_for_yt_dlp(mode, quality),
-            "outtmpl": out_tmpl,
-            "progress_hooks": [_hook],
-            "max_filesize": settings.max_file_size_bytes,
-            "restrictfilenames": False,
-        }
+    primary_selector = _format_selector_for_yt_dlp(
+        mode,
+        quality,
+        format_id=format_id,
+        format_selector=format_selector,
     )
+    safe_fallback = _sanitize_selector(fallback_selector)
+    selectors_to_try = [primary_selector]
+    if safe_fallback and safe_fallback != primary_selector:
+        selectors_to_try.append(safe_fallback)
 
-    if mode == "video":
-        opts["merge_output_format"] = "mp4"
-    else:
-        opts["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": audio_format,
-                "preferredquality": bitrate,
-            }
-        ]
-
+    info: dict[str, Any] | None = None
+    last_exc: Exception | None = None
     on_progress(4.0, "Extracting media info...", None, None)
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except (DownloadError, ExtractorError) as exc:
-        raise classify_yt_dlp_error(exc) from exc
+
+    for idx, sel in enumerate(selectors_to_try):
+        opts = _build_ydl_base_opts()
+        opts.update(
+            {
+                "format": sel,
+                "outtmpl": out_tmpl,
+                "progress_hooks": [_hook],
+                "max_filesize": settings.max_file_size_bytes,
+                "restrictfilenames": False,
+            }
+        )
+        if mode == "video":
+            opts["merge_output_format"] = "mp4"
+        elif is_muxed_audio or clean_audio_ext in {"opus", "mp3"}:
+            # Extract/remux cleanly when audio comes from a muxed video or opus-in-webm container
+            pp: dict[str, Any] = {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": clean_audio_ext,
+            }
+            if is_muxed_audio and bitrate and bitrate.isdigit():
+                pp["preferredquality"] = bitrate
+            opts["postprocessors"] = [pp]
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            last_exc = None
+            break
+        except (DownloadError, ExtractorError) as exc:
+            last_exc = exc
+            # Only fall back if the exact format_id disappeared (e.g. rotated tokens)
+            if idx + 1 < len(selectors_to_try) and "format" in str(exc).lower():
+                continue
+            raise classify_yt_dlp_error(exc) from exc
+
+    if last_exc is not None:
+        raise classify_yt_dlp_error(last_exc) from last_exc
 
     if info and "entries" in info and info["entries"]:
         info = next((e for e in info["entries"] if e), info)
@@ -1103,7 +1694,13 @@ def _download_with_yt_dlp(
         path=final_path,
         filename=filename,
         title=extracted_title,
-        format_label=_format_label(mode, quality, audio_format, bitrate),
+        format_label=_format_label(
+            mode,
+            quality,
+            clean_audio_ext,
+            bitrate,
+            requested_label=requested_format_label,
+        ),
         size_bytes=size,
         extractor="yt-dlp",
     )
@@ -1117,8 +1714,11 @@ def _download_stream_with_ffmpeg(
     audio_format: AudioFormat,
     bitrate: AudioBitrate,
     on_progress: ProgressCallback,
+    *,
+    requested_format_label: str | None = None,
+    exact_variant: bool = False,
 ) -> DownloadArtifact:
-    """Step 3: Hand sniffed .mp4 / .m3u8 / .mpd stream directly to FFmpeg."""
+    """Step 3: Hand sniffed .mp4 / .m3u8 / .mpd (or selected HLS variant) directly to FFmpeg."""
     if not settings.ffmpeg_path:
         raise MediaError(
             ErrorCode.MISSING_DEPENDENCY,
@@ -1126,12 +1726,16 @@ def _download_stream_with_ffmpeg(
             status_code=500,
         )
 
-    ext = audio_format if mode == "audio" else "mp4"
+    clean_audio_ext = (audio_format or "m4a").lower().strip().lstrip(".")
+    if clean_audio_ext not in {"m4a", "mp3", "opus", "ogg", "flac", "wav", "aac", "webm"}:
+        clean_audio_ext = "m4a"
+    ext = clean_audio_ext if mode == "audio" else "mp4"
     output_path = job_dir / f"output.{ext}"
 
-    duration, source_height = _probe_duration_ffprobe(sniffed.url, sniffed.headers)
-    if duration is None:
-        duration = sniffed.duration
+    probe = _probe_media_ffprobe(sniffed.url, sniffed.headers)
+    duration = probe.get("duration") if probe.get("duration") is not None else sniffed.duration
+    source_height = probe.get("height")
+    source_audio_codec = str(probe.get("audio_codec") or "").lower()
 
     cmd: list[str] = [
         settings.ffmpeg_path,
@@ -1159,12 +1763,19 @@ def _download_stream_with_ffmpeg(
 
     if mode == "audio":
         cmd.append("-vn")
-        if audio_format == "mp3":
-            cmd.extend(["-c:a", "libmp3lame", "-b:a", f"{bitrate}k"])
+        if clean_audio_ext == "m4a" and source_audio_codec in {"aac", "alac"}:
+            cmd.extend(["-c:a", "copy", "-movflags", "+faststart"])
+        elif clean_audio_ext == "mp3":
+            br = f"{bitrate}k" if bitrate and bitrate.isdigit() else "192k"
+            cmd.extend(["-c:a", "libmp3lame", "-b:a", br])
+        elif clean_audio_ext == "opus":
+            br = f"{bitrate}k" if bitrate and bitrate.isdigit() else "128k"
+            cmd.extend(["-c:a", "libopus", "-b:a", br])
         else:
-            cmd.extend(["-c:a", "aac", "-b:a", f"{bitrate}k", "-movflags", "+faststart"])
+            br = f"{bitrate}k" if bitrate and bitrate.isdigit() else "160k"
+            cmd.extend(["-c:a", "aac", "-b:a", br, "-movflags", "+faststart"])
     else:
-        target_height = None if quality == "best" else int(quality)
+        target_height = int(quality) if (not exact_variant and quality and quality.isdigit()) else None
         needs_scale = bool(
             target_height and (source_height is None or source_height > target_height)
         )
@@ -1260,7 +1871,13 @@ def _download_stream_with_ffmpeg(
         path=output_path,
         filename=filename,
         title=sniffed.title,
-        format_label=_format_label(mode, quality, audio_format, bitrate),
+        format_label=_format_label(
+            mode,
+            quality,
+            clean_audio_ext,
+            bitrate,
+            requested_label=requested_format_label,
+        ),
         size_bytes=size,
         extractor="playwright",
     )
@@ -1274,6 +1891,14 @@ def execute_download_pipeline(
     audio_format: AudioFormat,
     bitrate: AudioBitrate,
     on_progress: ProgressCallback,
+    *,
+    format_id: str | None = None,
+    format_selector: str | None = None,
+    fallback_selector: str | None = None,
+    requested_format_label: str | None = None,
+    stream_url: str | None = None,
+    title_hint: str | None = None,
+    is_muxed_audio: bool = False,
 ) -> DownloadArtifact:
     """Execute full 3-step download pipeline into an isolated job directory."""
     validated_url = validate_public_url(url)
@@ -1286,6 +1911,30 @@ def execute_download_pipeline(
         )
     job_dir.mkdir(parents=True, exist_ok=True)
 
+    # Direct exact stream URL path (e.g., selected HLS variant playlist or probed direct MP4)
+    if stream_url:
+        safe_stream = validate_public_url(stream_url)
+        st_type = "hls" if ".m3u8" in safe_stream.lower() else ("dash" if ".mpd" in safe_stream.lower() else "mp4")
+        direct_stream = SniffedStream(
+            url=safe_stream,
+            stream_type=st_type,
+            score=130,
+            title=(title_hint or "").strip() or f"Media from {_friendly_platform(None, resolved_url)}",
+            platform=_friendly_platform(None, resolved_url),
+            headers={"User-Agent": _IG_EMBED_UA} if _is_instagram_url(resolved_url) else {},
+        )
+        return _download_stream_with_ffmpeg(
+            direct_stream,
+            job_dir,
+            mode,
+            quality,
+            audio_format,
+            bitrate,
+            on_progress,
+            requested_format_label=requested_format_label,
+            exact_variant=True,
+        )
+
     # Step 1: yt-dlp primary
     yt_err: MediaError | None = None
     try:
@@ -1297,6 +1946,11 @@ def execute_download_pipeline(
             audio_format,
             bitrate,
             on_progress,
+            format_id=format_id,
+            format_selector=format_selector,
+            fallback_selector=fallback_selector,
+            requested_format_label=requested_format_label,
+            is_muxed_audio=is_muxed_audio,
         )
     except MediaError as exc:
         yt_err = exc
@@ -1316,6 +1970,7 @@ def execute_download_pipeline(
                 audio_format,
                 bitrate,
                 on_progress,
+                requested_format_label=requested_format_label,
             )
 
     if yt_err and yt_err.code not in {
@@ -1345,4 +2000,5 @@ def execute_download_pipeline(
         audio_format,
         bitrate,
         on_progress,
+        requested_format_label=requested_format_label,
     )

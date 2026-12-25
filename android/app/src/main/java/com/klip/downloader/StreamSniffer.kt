@@ -31,7 +31,10 @@ data class SniffedResult(
     val referer: String?,
     val finalPageUrl: String? = null,
     val durationSec: Double? = null,
-    val userAgent: String? = null
+    val userAgent: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val formatsJson: JSONObject? = null
 )
 
 class SnifferException(
@@ -106,32 +109,32 @@ object StreamSniffer {
         return out.toByteArray()
     }
 
-    private fun manifestHasDrm(manifestUrl: String, referer: String?, ua: String): Boolean {
+    private fun fetchManifest(manifestUrl: String, referer: String?, ua: String): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4000
-                readTimeout = 4000
+                connectTimeout = 5000
+                readTimeout = 6000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", ua)
                 if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
             }
             if (conn.responseCode in 200..299) {
-                val bytes = conn.inputStream.use { readUpTo(it, 16384) }
-                if (bytes.isNotEmpty()) {
-                    val sample = String(bytes, Charsets.UTF_8).lowercase(Locale.US)
-                    DRM_MANIFEST_HINTS.any { sample.contains(it) }
-                } else {
-                    false
-                }
+                val bytes = conn.inputStream.use { readUpTo(it, 262_144) }
+                if (bytes.isNotEmpty()) String(bytes, Charsets.UTF_8) else null
             } else {
-                false
+                null
             }
         } catch (_: Throwable) {
-            false
+            null
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun manifestTextHasDrm(text: String): Boolean {
+        val sample = text.lowercase(Locale.US)
+        return DRM_MANIFEST_HINTS.any { sample.contains(it) }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -350,16 +353,23 @@ object StreamSniffer {
             throw SnifferException("TIMEOUT", "Timed out scanning the page for playable streams.")
         }
 
-        // Perform DRM manifest checks strictly off the main thread
+        // Perform DRM manifest checks and HLS variant parsing strictly off the main thread
         val sorted = scan.candidates.sortedByDescending { it.score }
         var foundDrm = scan.drmDetected
+        var chosenFormats: JSONObject? = null
         val best = withContext(Dispatchers.IO) {
             var chosen: Candidate? = null
             for (cand in sorted) {
                 if (cand.streamType == "hls" || cand.streamType == "dash") {
-                    if (manifestHasDrm(cand.url, cand.referer, ua)) {
-                        foundDrm = true
-                        continue
+                    val text = fetchManifest(cand.url, cand.referer, ua)
+                    if (text != null) {
+                        if (manifestTextHasDrm(text)) {
+                            foundDrm = true
+                            continue
+                        }
+                        if (cand.streamType == "hls") {
+                            chosenFormats = parseHlsMaster(cand.url, text)
+                        }
                     }
                 }
                 chosen = cand
@@ -406,7 +416,119 @@ object StreamSniffer {
             platform = host,
             referer = best.referer,
             finalPageUrl = scan.currentUrl,
-            userAgent = ua
+            userAgent = ua,
+            formatsJson = chosenFormats
         )
+    }
+
+    private fun parseHlsMaster(masterUrl: String, text: String): JSONObject? {
+        if (!text.lowercase(Locale.US).contains("#ext-x-stream-inf")) return null
+        val resRe = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+        val avgBwRe = Regex("""AVERAGE-BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        val bwRe = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        val codecsRe = Regex("""CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
+        val uriRe = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+        val nameRe = Regex("""NAME="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val variants = sortedMapOf<Int, Pair<Int, JSONObject>>()
+        val audioArr = org.json.JSONArray()
+        var lowestVariant: Pair<Int, String>? = null
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val upper = line.uppercase(Locale.US)
+            if (upper.startsWith("#EXT-X-MEDIA:") && upper.contains("TYPE=AUDIO")) {
+                val uri = uriRe.find(line)?.groupValues?.get(1) ?: continue
+                val absUri = runCatching { URI(masterUrl).resolve(uri).toString() }.getOrNull() ?: continue
+                if (!absUri.startsWith("http://") && !absUri.startsWith("https://")) continue
+                val name = nameRe.find(line)?.groupValues?.get(1)?.trim().orEmpty()
+                val label = if (name.isNotEmpty() && name.lowercase(Locale.US) !in setOf("audio", "default")) {
+                    "$name · M4A"
+                } else {
+                    "M4A"
+                }
+                audioArr.put(
+                    JSONObject()
+                        .put("id", "hls-a-${audioArr.length() + 1}")
+                        .put("label", label)
+                        .put("ext", "m4a")
+                        .put("codec", "M4A")
+                        .put("stream_url", absUri)
+                        .put("is_muxed", false)
+                        .put("detail", "HLS audio track")
+                )
+                continue
+            }
+            if (!upper.startsWith("#EXT-X-STREAM-INF:")) continue
+            if (i + 1 >= lines.size) continue
+            val next = lines[i + 1]
+            if (next.startsWith("#")) continue
+            val absUrl = runCatching { URI(masterUrl).resolve(next).toString() }.getOrNull() ?: continue
+            if (!absUrl.startsWith("http://") && !absUrl.startsWith("https://")) continue
+
+            val resM = resRe.find(line) ?: continue
+            val w = resM.groupValues[1].toIntOrNull() ?: continue
+            val h = resM.groupValues[2].toIntOrNull() ?: continue
+            val tier = minOf(w, h)
+            val bw = (avgBwRe.find(line) ?: bwRe.find(line))?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (lowestVariant == null || (bw > 0 && bw < lowestVariant.first)) {
+                lowestVariant = bw to absUrl
+            }
+            val label = when {
+                tier >= 4320 -> "8K"
+                tier == 2160 -> "4K"
+                else -> "${tier}p"
+            }
+            val vCodec = codecsRe.find(line)?.groupValues?.get(1)?.substringBefore(',')?.let {
+                val c = it.lowercase(Locale.US)
+                when {
+                    c.startsWith("avc1") || c.startsWith("h264") -> "H.264"
+                    c.startsWith("hev1") || c.startsWith("hvc1") -> "HEVC"
+                    c.startsWith("vp09") || c.startsWith("vp9") -> "VP9"
+                    c.startsWith("av01") -> "AV1"
+                    else -> null
+                }
+            }
+            val parts = mutableListOf("${w}×${h}", "HLS · MP4")
+            if (vCodec != null) parts.add(vCodec)
+            if (bw > 0) parts.add("${bw / 1000} kbps")
+
+            val obj = JSONObject()
+                .put("id", "hls-$tier")
+                .put("label", label)
+                .put("height", tier)
+                .put("width", w)
+                .put("actual_height", h)
+                .put("ext", "mp4")
+                .put("codec", vCodec ?: JSONObject.NULL)
+                .put("has_audio", true)
+                .put("stream_url", absUrl)
+                .put("detail", parts.joinToString(" · "))
+
+            val prev = variants[tier]
+            if (prev == null || bw > prev.first) {
+                variants[tier] = bw to obj
+            }
+        }
+
+        if (variants.isEmpty()) return null
+        val videoArr = org.json.JSONArray()
+        variants.values.forEach { videoArr.put(it.second) }
+        if (audioArr.length() == 0 && lowestVariant != null) {
+            audioArr.put(
+                JSONObject()
+                    .put("id", "hls-audio-m4a")
+                    .put("label", "M4A")
+                    .put("ext", "m4a")
+                    .put("codec", "M4A")
+                    .put("stream_url", lowestVariant.second)
+                    .put("is_muxed", true)
+                    .put("detail", "M4A · Audio from HLS stream")
+            )
+        }
+        return JSONObject()
+            .put("video_options", videoArr)
+            .put("audio_options", audioArr)
     }
 }
