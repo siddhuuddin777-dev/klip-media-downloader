@@ -4,11 +4,15 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -24,6 +28,10 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.BLACK),
+            navigationBarStyle = SystemBarStyle.dark(Color.BLACK)
+        )
         super.onCreate(savedInstanceState)
 
         window.decorView.setBackgroundColor(Color.BLACK)
@@ -59,18 +67,36 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(klipBridge, "KlipNative")
         }
 
-        // Prevent status bar, cutout, gesture bar, and soft keyboard overlap on Android 11-15+
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+        // WebView ignores View.setPadding() for web content on Android 15+ edge-to-edge.
+        // Apply system bar, cutout, and IME insets to a pitch-black FrameLayout wrapper instead,
+        // and consume them so Chromium doesn't double-apply env(safe-area-inset-*).
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or
                     WindowInsetsCompat.Type.displayCutout() or
                     WindowInsetsCompat.Type.ime()
             )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+            WindowInsetsCompat.CONSUMED
         }
 
-        setContentView(webView)
+        setContentView(container)
+        ViewCompat.requestApplyInsets(container)
         extractSharedUrl(intent)?.let { pendingSharedUrl = it }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
